@@ -58,6 +58,7 @@ def apply_flow_calibration(df: pl.DataFrame, config: FlowCalibrationConfig) -> p
     if df.is_empty() and ("flow_lpm" not in df.columns or "timestamp" not in df.columns):
         return df.with_columns(
             pl.Series("q_corrected", [], dtype=pl.Float64),
+            pl.Series("flow_lpm_q_corrected", [], dtype=pl.Float64),
             pl.Series("fq", [], dtype=pl.Float64),
         )
     if "flow_lpm" not in df.columns or "timestamp" not in df.columns:
@@ -87,7 +88,7 @@ def apply_flow_calibration(df: pl.DataFrame, config: FlowCalibrationConfig) -> p
         fq.alias("fq"),
     )
     for name in list(result.columns):
-        if name.startswith("sigma_") and not name.endswith("_q_corrected"):
+        if name.startswith(("sigma_0_", "sigma_b1999_nsc_")) and not name.endswith("_q_corrected"):
             result = result.with_columns((pl.col(name) * pl.col("fq")).alias(f"{name}_q_corrected"))
     return result
 

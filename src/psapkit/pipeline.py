@@ -100,7 +100,21 @@ def _assemble(rows: list[dict], drifted: bool = False) -> pl.DataFrame:
             record[column] = sum(row[column] for row in group) / len(group)
         records.append(record)
     if records:
-        return pl.DataFrame(records)
+        int_cols = (
+            "volume_sum", "seconds_since_E", "blue_ad_sample", "blue_ad_ref", "blue_n_meas", "blue_n_overflow",
+            "green_ad_sample", "green_ad_ref", "green_n_meas", "green_n_overflow", "red_ad_sample", "red_ad_ref",
+            "red_n_meas", "red_n_overflow", "dark_ad_sample", "dark_ad_ref", "dark_seconds_since_start",
+            "dark_realtime_sample_current", "dark_realtime_ref_current",
+        )
+        max_u64 = (1 << 64) - 1
+        for rec in records:
+            for col in int_cols:
+                val = rec[col]
+                if val is not None and not (0 <= val <= max_u64):
+                    rec[col] = None
+                    rec["has_validation_warn"] = True
+        overrides = {col: pl.UInt64 for col in int_cols}
+        return pl.DataFrame(records, schema_overrides=overrides, infer_schema_length=None)
     return pl.DataFrame(schema={
         "timestamp": pl.Datetime("us"), "dt_seconds": pl.Float64,
         "abs_blue": pl.Float64, "abs_green": pl.Float64, "abs_red": pl.Float64,

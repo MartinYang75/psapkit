@@ -6,11 +6,16 @@ import polars as pl
 import pytest
 
 from psapkit import (
-    AbsorptionConfig, FlowCalibrationConfig, FlowSegment, ScreeningConfig,
-    compute_psap_absorption, decode_psap_hex, detect_rapid_transients,
-    process_l1_5_to_l2, process_l1_to_l1_5, process_raw_to_l1, run_psap_workflow,
+    AbsorptionConfig, CANONICAL_FLAG_BITS, FlowCalibrationConfig, FlowSegment,
+    ScreeningConfig, VIRKKULA2010_PARAMS, aggregate_meteo_hourly,
+    apply_bond1999_correction, apply_virkkula2010_correction,
+    build_integrated_hourly_dataset, compute_psap_absorption, compute_uv_wind,
+    decode_flags_hex, decode_psap_hex, detect_rapid_transients, encode_flags_hex,
+    interpolate_scattering_to_psap, process_l1_5_to_l2, process_l1_to_l1_5,
+    process_raw_to_l1, run_psap_workflow,
 )
 from psapkit.absorption import MOD_40BIT
+from psapkit.screening import TRANSIENT_DIAGNOSTIC_COLS
 
 
 SAMPLE_DIR = Path(__file__).parents[1] / "examples" / "sample_data"
@@ -102,9 +107,14 @@ def test_multiscale_transients_stable_short_and_long(length):
                           "flag_base_candidate": candidates})
     result = detect_rapid_transients(frame)
     assert result.height == length
-    for col in ("med_13h", "med_73h", "med_361h", "iforest_prob", "flag_rapid_transient"):
-        assert col in result.columns
+    assert "flag_rapid_transient" in result.columns
+    for col in TRANSIENT_DIAGNOSTIC_COLS:
+        assert col not in result.columns
     assert result["flag_rapid_transient"].null_count() == 0
+
+    with_diag = detect_rapid_transients(frame, include_diagnostics=True)
+    for col in (*TRANSIENT_DIAGNOSTIC_COLS, "flag_rapid_transient"):
+        assert col in with_diag.columns
 
 
 def test_transient_detector_configurable_windows_and_small_iforest_fallback():
@@ -185,7 +195,9 @@ def test_dome_c_flow_calibration_all_three_periods():
         "timestamp": [datetime(2013, 1, 1), datetime(2015, 1, 1), datetime(2020, 1, 1)],
         "flow_lpm": [1.0, 1.0, 1.0],
         "sigma_0_green": [0.1, 0.1, 0.1],
+        "sigma_b1999_nsc_green": [0.05, 0.05, 0.05],
         "sigma_b1999_green": [0.04, 0.04, 0.04],
+        "sigma_v2010_green": [0.03, 0.03, 0.03],
     })
     out = apply_flow_calibration(df, FlowCalibrationConfig.dome_c_default("gt05"))
     base = datetime(2007, 9, 29)
@@ -203,18 +215,30 @@ def test_dome_c_flow_calibration_all_three_periods():
     for i, eq in enumerate(expected_q):
         assert out["flow_lpm_q_corrected"][i] == pytest.approx(eq)
         assert out["fq"][i] == pytest.approx(1.0 / eq)
-    assert out["sigma_b1999_green_q_corrected"][2] == pytest.approx(0.04 / expected_q[2])
+        assert out["sigma_0_green_q_corrected"][i] == pytest.approx(0.1 / eq)
+        assert out["sigma_b1999_nsc_green_q_corrected"][i] == pytest.approx(0.05 / eq)
+    assert "sigma_b1999_green_q_corrected" not in out.columns
+    assert "sigma_v2010_green_q_corrected" not in out.columns
 
 
 def test_l1_5_bond1999_and_clean_background_subset():
     result = run_psap_workflow(REAL_SAMPLES[0])
     assert result.l1_5.height == 24
-    assert "sigma_b1999_green_q_corrected" in result.l1_5.columns
+    assert result.l1_5["fq"].drop_nulls().to_list() == pytest.approx([1.0] * result.l1_5["fq"].drop_nulls().len())
+    assert "sigma_b1999_nsc_green" in result.l1_5.columns
+    assert "sigma_b1999_green" not in result.l1_5.columns
     assert "flag_has_psap" in result.l2.columns
     assert "flag_spike_10m" in result.l2.columns
     # flag_clean_background must always be a subset of flag_base_candidate
     invalid_clean = result.l2.filter(pl.col("flag_clean_background") & (~pl.col("flag_base_candidate")))
     assert invalid_clean.height == 0
+
+    cal_result = run_psap_workflow(REAL_SAMPLES[0], flow_config=FlowCalibrationConfig.dome_c_default())
+    idx = cal_result.l1_5["sigma_0_green_q_corrected"].is_not_null()
+    s0_cal = cal_result.l1_5.filter(idx)["sigma_0_green_q_corrected"][0]
+    tr_g = cal_result.l1_5.filter(idx)["tr_recomputed_green"][0]
+    nsc_g = cal_result.l1_5.filter(idx)["sigma_b1999_nsc_green"][0]
+    assert nsc_g == pytest.approx(s0_cal / (1.5557 * tr_g + 1.0227))
 
 
 def test_default_spot_area_dome_c_preset_and_hourly_default():
@@ -241,3 +265,280 @@ def test_default_spot_area_dome_c_preset_and_hourly_default():
     assert wf_default.l1_5["sigma_0_green"].drop_nulls().to_list() == pytest.approx(
         l15_preset["sigma_0_green"].drop_nulls().to_list()
     )
+
+
+def test_interpolate_scattering_preserves_original_wavelengths():
+    df = pl.DataFrame({
+        "timestamp": [datetime(2020, 1, 1), datetime(2020, 1, 1, 1), datetime(2020, 1, 1, 2)],
+        "SCA450_L2": [10.0, 20.0, -0.5],
+        "SCA525_L2": [8.0, 16.0, 5.0],
+        "SCA635_L2": [6.0, 12.0, 3.0],
+        "BSC450_L2": [1.2, 2.4, 0.1],
+        "BSC525_L2": [1.0, 2.0, 0.5],
+        "BSC635_L2": [0.8, 1.6, 0.3],
+        "sae_eff_450": [1.2, -0.5, None],
+        "sae_eff_525": [1.4, 4.0, None],
+        "sae_eff_635": [1.5, None, None],
+    })
+    out = interpolate_scattering_to_psap(df, clamp_sae=(0.0, 2.0), default_sae=1.3)
+    for col in ("sca_450", "sca_525", "sca_635", "bsc_450", "bsc_525", "bsc_635", "sca_467", "sca_530", "sca_660"):
+        assert col in out.columns
+    assert out["sca_467"][0] == pytest.approx(10.0 * (467.0 / 450.0) ** (-1.2))
+    assert out["sca_530"][0] == pytest.approx(8.0 * (530.0 / 525.0) ** (-1.4))
+    assert out["sca_660"][0] == pytest.approx(6.0 * (660.0 / 635.0) ** (-1.5))
+    # Extreme SAE clamped to (0.0, 2.0)
+    assert out["sca_467"][1] == pytest.approx(20.0)
+    assert out["sca_530"][1] == pytest.approx(16.0 * (530.0 / 525.0) ** (-2.0))
+    # Negative sca_450 & null sae_eff_450 falls back to default_sae=1.3
+    assert out["sca_467"][2] == pytest.approx(-0.5 * (467.0 / 450.0) ** (-1.3))
+
+
+def test_bond1999_with_and_without_scattering():
+    df_no_sca = pl.DataFrame({
+        "timestamp": [datetime(2020, 1, 1)],
+        "tr_recomputed_blue": [0.9],
+        "tr_recomputed_green": [0.8],
+        "tr_recomputed_red": [0.85],
+        "sigma_0_blue_q_corrected": [1.2],
+        "sigma_0_green_q_corrected": [1.0],
+        "sigma_0_red_q_corrected": [0.8],
+    })
+    out_nsc = apply_bond1999_correction(df_no_sca)
+    assert "sigma_b1999_nsc_green" in out_nsc.columns
+    assert "sigma_b1999_green" not in out_nsc.columns
+    assert out_nsc["sigma_b1999_nsc_green"][0] == pytest.approx(1.0 / (1.5557 * 0.8 + 1.0227))
+
+    df_with_sca = df_no_sca.vstack(pl.DataFrame({
+        "timestamp": [datetime(2020, 1, 1, 1), datetime(2020, 1, 1, 2)],
+        "tr_recomputed_blue": [0.9, 0.9],
+        "tr_recomputed_green": [0.8, 0.8],
+        "tr_recomputed_red": [0.85, 0.85],
+        "sigma_0_blue_q_corrected": [1.2, 1.2],
+        "sigma_0_green_q_corrected": [1.0, 1.0],
+        "sigma_0_red_q_corrected": [0.8, 0.8],
+    })).with_columns([
+        pl.Series("sca_467", [10.0, 0.0, None]),
+        pl.Series("sca_530", [8.0, 0.0, None]),
+        pl.Series("sca_660", [6.0, 0.0, None]),
+    ])
+    out_sc = apply_bond1999_correction(df_with_sca)
+    expected_nsc = 1.0 / (1.5557 * 0.8 + 1.0227)
+    expected_b = expected_nsc - 0.0164 * 8.0
+    assert out_sc["sigma_b1999_green"][0] == pytest.approx(expected_b)
+    assert out_sc["ssa_b1999_green"][0] == pytest.approx(8.0 / (8.0 + expected_b))
+    assert out_sc["ssa_b1999_green"][1] is None
+    assert out_sc["sigma_b1999_green"][2] is None
+    assert out_sc["sigma_b1999_nsc_green"][2] == pytest.approx(expected_nsc)
+
+
+def test_virkkula2010_five_param_iterative_convergence_and_null_sca():
+    df = pl.DataFrame({
+        "timestamp": [datetime(2020, 1, 1), datetime(2020, 1, 1, 1), datetime(2020, 1, 1, 2)],
+        "tr_recomputed_blue": [0.80, 0.80, 0.80],
+        "tr_recomputed_green": [0.75, 0.75, 0.75],
+        "tr_recomputed_red": [0.85, 0.85, 0.85],
+        "sigma_0_blue_q_corrected": [2.0, 2.0, 2.0],
+        "sigma_0_green_q_corrected": [1.5, 1.5, 1.5],
+        "sigma_0_red_q_corrected": [1.0, 1.0, 1.0],
+        "sca_467": [25.0, 0.0, None],
+        "sca_530": [20.0, 0.0, None],
+        "sca_660": [15.0, 0.0, None],
+    })
+    out_10 = apply_virkkula2010_correction(apply_bond1999_correction(df), AbsorptionConfig(v2010_max_iter=10))
+    out_3 = apply_virkkula2010_correction(apply_bond1999_correction(df), AbsorptionConfig(v2010_max_iter=3))
+    import math
+    for band, sca_val, s0_val, tr_val in (("blue", 25.0, 2.0, 0.80), ("green", 20.0, 1.5, 0.75), ("red", 15.0, 1.0, 0.85)):
+        sig10 = out_10[f"sigma_v2010_{band}"][0]
+        sig3 = out_3[f"sigma_v2010_{band}"][0]
+        assert abs(sig10 - sig3) < 1e-5
+        w0 = sca_val / (sca_val + sig10)
+        p = VIRKKULA2010_PARAMS[band]
+        rhs = (p["k0"] + p["k1"] * (p["h0"] + p["h1"] * w0) * math.log(tr_val)) * s0_val - p["s"] * sca_val
+        assert sig10 == pytest.approx(rhs, abs=1e-6)
+        assert out_10[f"ssa_v2010_{band}"][0] == pytest.approx(w0)
+        # Zero sca fallback still computes valid sigma_v2010 using omega0=0.95, ssa masked to null
+        rhs_zero = (p["k0"] + p["k1"] * (p["h0"] + p["h1"] * 0.95) * math.log(tr_val)) * s0_val
+        assert out_10[f"sigma_v2010_{band}"][1] == pytest.approx(rhs_zero, abs=1e-6)
+        assert out_10[f"ssa_v2010_{band}"][1] is None
+        # Null sca produces null sigma_v2010 and ssa_v2010 while preserving sigma_b1999_nsc
+        assert out_10[f"sigma_v2010_{band}"][2] is None
+        assert out_10[f"ssa_v2010_{band}"][2] is None
+        assert out_10[f"sigma_b1999_nsc_{band}"][2] is not None
+
+
+def test_wind_1m_vs_1h_epoch_sectors_and_pre_if_ordering():
+    import math
+
+    cfg = ScreeningConfig.dome_c_default()
+    hours = [
+        datetime(2013, 12, 31, 23, 0),
+        datetime(2014, 1, 1, 0, 0),
+        datetime(2014, 1, 1, 1, 0),
+    ] + [datetime(2014, 1, 1, 2 + k, 0) for k in range(21)]
+    ts_1m, ws_1m, wd_1m = [], [], []
+    for h_idx, h_start in enumerate(hours):
+        for m in range(60):
+            ts_1m.append(h_start + timedelta(minutes=m))
+            ws_1m.append(5.0)
+            if h_idx in (0, 1):
+                wd_1m.append(115.0)
+            elif h_idx == 2:
+                wd_1m.append(60.0 if m < 2 else 155.0)
+            else:
+                wd_1m.append(160.0)
+    met_1m = compute_uv_wind(pl.DataFrame({"timestamp": ts_1m, "wind_speed": ws_1m, "wind_direction": wd_1m}))
+    met_1h = aggregate_meteo_hourly(met_1m, wd_contam_sectors=cfg.wd_contam_sectors)
+
+    psap_hourly = pl.DataFrame({
+        "timestamp": hours,
+        "flow_lpm": [1.0] * len(hours),
+        "tr_recomputed_green": [0.95] * len(hours),
+        "sigma_b1999_nsc_green": [0.50 if i == 2 else 0.01 + 0.0005 * (i % 3) for i in range(len(hours))],
+    })
+    l2_1m = process_l1_5_to_l2(psap_hourly, meteo_df=met_1h, config=cfg)
+    assert l2_1m["flag_wd_contam_1m"][0] is False and l2_1m["flag_wd_contam_1h"][0] is False
+    assert l2_1m["flag_wd_contam_1m"][1] is True and l2_1m["flag_wd_contam_1h"][1] is True
+    assert l2_1m["flag_wd_contam_1m"][2] is True and l2_1m["flag_wd_contam_1h"][2] is False
+    assert l2_1m["flag_wd_contam"][2] is True
+    # Excluded before Isolation Forest runs
+    assert l2_1m["flag_base_candidate"][2] is False
+    assert l2_1m["flag_rapid_transient"][2] is False
+    for diag_col in TRANSIENT_DIAGNOSTIC_COLS:
+        assert diag_col not in l2_1m.columns
+
+    cfg_1h = ScreeningConfig(wd_contam_sectors=cfg.wd_contam_sectors, wd_contam_mode="1h")
+    l2_1h = process_l1_5_to_l2(psap_hourly, meteo_df=met_1h, config=cfg_1h)
+    assert l2_1h["flag_wd_contam_1m"][2] is True
+    assert l2_1h["flag_wd_contam_1h"][2] is False
+    assert l2_1h["flag_wd_contam"][2] is False
+    assert not math.isnan(l2_1h["ws"][2])
+
+
+def test_separate_blacklists_half_open_and_scope():
+    hours = [datetime(2020, 1, 1, h, 0) for h in range(6)]
+    df = pl.DataFrame({
+        "timestamp": hours,
+        "flow_lpm": [1.0] * 6,
+        "tr_recomputed_green": [0.95] * 6,
+        "sigma_0_green": [0.02] * 6,
+        "sca_450": [10.0] * 6,
+        "sca_525": [8.0] * 6,
+        "sca_635": [6.0] * 6,
+        "major_state": ["00", "00", "00", "00", "01", "00"],
+    })
+    psap_bl = pl.DataFrame({
+        "start_time": [datetime(2020, 1, 1, 3, 0)],
+        "end_time": [datetime(2020, 1, 1, 4, 0)],
+        "scope": ["ambient_only"],
+    })
+    nephe_bl = pl.DataFrame({
+        "start_time": [datetime(2020, 1, 1, 4, 0), datetime(2020, 1, 1, 5, 0)],
+        "end_time": [datetime(2020, 1, 1, 5, 0), datetime(2020, 1, 1, 6, 0)],
+        "scope": ["ambient_only", "all_including_cal"],
+    })
+    out = process_l1_5_to_l2(
+        df,
+        config=ScreeningConfig(
+            psap_blacklist=psap_bl,
+            nephe_blacklist=nephe_bl,
+            enable_transient_screening=False,
+        ),
+    )
+    # Half-open [03:00, 04:00) flags hour 3 only, leaving hours 2 and 4 False
+    assert out["flag_psap_blacklist"].to_list() == [False, False, False, True, False, False]
+    # Hour 4 has major_state='01' with scope='ambient_only' -> skipped; Hour 5 ambient -> flagged
+    assert out["flag_nephe_blacklist"].to_list() == [False, False, False, False, False, True]
+    assert out["flag_clean_nephe"][3] is True
+    assert out["flag_clean_psap"][3] is False
+    assert out["flag_clean_psap"][5] is True
+    assert out["flag_clean_nephe"][5] is False
+
+
+def test_flags_hex_roundtrip_and_zero_transient_diagnostics():
+    row = {name: (name in {"flag_has_psap", "flag_has_nephe", "flag_has_meteo"}) for name in CANONICAL_FLAG_BITS}
+    df = pl.DataFrame([row])
+    encoded = encode_flags_hex(df, drop_bool_cols=True)
+    assert encoded["qc_flags_hex"][0] == "0007"
+    assert all(c not in encoded.columns for c in CANONICAL_FLAG_BITS)
+    decoded_df = decode_flags_hex(encoded)
+    decoded_series = decode_flags_hex(encoded["qc_flags_hex"])
+    for name in CANONICAL_FLAG_BITS:
+        expected = name in {"flag_has_psap", "flag_has_nephe", "flag_has_meteo"}
+        assert decoded_df[name][0] is expected
+        assert decoded_series[name][0] is expected
+
+    df_l15 = pl.DataFrame({
+        "timestamp": [datetime(2020, 1, 1, h) for h in range(4)],
+        "flow_lpm": [1.0] * 4,
+        "tr_recomputed_green": [0.95] * 4,
+        "sigma_0_green": [0.01] * 4,
+    })
+    out = process_l1_5_to_l2(df_l15, config=ScreeningConfig(pack_flags_hex=True, drop_packed_flags=True))
+    assert "qc_flags_hex" in out.columns
+    for c in (*TRANSIENT_DIAGNOSTIC_COLS, *CANONICAL_FLAG_BITS):
+        assert c not in out.columns
+
+
+def test_build_integrated_hourly_dataset_end_to_end():
+    psap_df = pl.DataFrame({
+        "timestamp": [datetime(2020, 1, 1, h) for h in range(4)],
+        "spot_id": [1] * 4,
+        "flow_lpm": [1.0] * 4,
+        "flow_lpm_q_corrected": [1.02] * 4,
+        "tr_recomputed_blue": [0.92] * 4,
+        "tr_recomputed_green": [0.90] * 4,
+        "tr_recomputed_red": [0.94] * 4,
+        "sigma_0_blue_q_corrected": [0.05] * 4,
+        "sigma_0_green_q_corrected": [0.04] * 4,
+        "sigma_0_red_q_corrected": [0.03] * 4,
+    })
+    nephe_df = pl.DataFrame({
+        "date_time": [datetime(2020, 1, 1, h) for h in range(1, 5)],
+        "SCA450_L2": [10.0, 10.0, 10.0, 10.0],
+        "SCA525_L2": [8.0, 8.0, 8.0, 8.0],
+        "SCA635_L2": [6.0, 6.0, 6.0, 6.0],
+        "BSC450_L2": [1.0, 1.0, 1.0, 1.0],
+        "BSC525_L2": [0.8, 0.8, 0.8, 0.8],
+        "BSC635_L2": [0.6, 0.6, 0.6, 0.6],
+        "sae_eff_450": [1.2] * 4,
+        "sae_eff_525": [1.3] * 4,
+        "sae_eff_635": [1.4] * 4,
+        "l2_qc_flag": [0, 0, 0, 0],
+        "flag_bsc_gt_sca": [False, False, False, False],
+        "is_rayleigh_leak_suspect": [False, True, False, False],
+    })
+    meteo_df = pl.DataFrame({
+        "timestamp": [datetime(2020, 1, 1, h) for h in range(5)],
+        "ws": [5.0] * 5,
+        "wd": [200.0] * 5,
+        "temp": [-30.0] * 5,
+        "pressure": [650.0] * 5,
+        "has_wd_contam_1m": [False] * 5,
+    })
+    scr_cfg = ScreeningConfig(
+        psap_blacklist=pl.DataFrame({"start_time": [datetime(2020, 1, 1, 1)], "end_time": [datetime(2020, 1, 1, 2)]}),
+        nephe_blacklist=pl.DataFrame({"start_time": [datetime(2020, 1, 1, 2)], "end_time": [datetime(2020, 1, 1, 3)]}),
+        enable_transient_screening=False,
+    )
+    out = build_integrated_hourly_dataset(psap_df, nephe_df=nephe_df, meteo_df=meteo_df, screening_config=scr_cfg)
+    assert out.height == 5
+    for col in (
+        "timestamp", "sca_450", "sca_525", "sca_635", "bsc_450", "bsc_525", "bsc_635",
+        "sca_467", "sca_530", "sca_660", "sigma_b1999_nsc_green", "sigma_b1999_green",
+        "sigma_v2010_green", "ws", "wd", "temp", "pressure",
+        "flag_clean_psap", "flag_clean_nephe", "flag_clean_joint",
+    ):
+        assert col in out.columns
+    for col in (*TRANSIENT_DIAGNOSTIC_COLS, "fq", "q_corrected", "flag_manual_blacklist", "date_time"):
+        assert col not in out.columns
+    # Hour 0: PSAP only
+    assert out["flag_has_psap"][0] is True and out["flag_has_nephe"][0] is False
+    assert out["sigma_b1999_nsc_green"][0] is not None and out["sigma_v2010_green"][0] is None
+    # Hour 1: PSAP blacklisted -> clean_nephe survives, clean_psap & clean_joint False
+    assert out["flag_clean_psap"][1] is False and out["flag_clean_nephe"][1] is True and out["flag_clean_joint"][1] is False
+    # Hour 2: Nephe blacklisted + rayleigh leak -> clean_psap survives, clean_nephe & clean_joint False
+    assert out["flag_clean_psap"][2] is True and out["flag_clean_nephe"][2] is False and out["flag_clean_joint"][2] is False
+    # Hour 3: Both clean -> clean_joint True
+    assert out["flag_clean_joint"][3] is True
+    # Hour 4: Aurora only
+    assert out["flag_has_psap"][4] is False and out["flag_has_nephe"][4] is True and out["flag_clean_nephe"][4] is True and out["flag_clean_joint"][4] is False

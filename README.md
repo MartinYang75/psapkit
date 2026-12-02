@@ -78,7 +78,7 @@ Optional stage outputs accept `.parquet` and `.csv` paths. The optional meteorol
 - Bond, T. C., Anderson, T. L., and Campbell, D. (1999). Calibration and intercomparison of filter-based measurements of visible light absorption by aerosols. *Aerosol Science and Technology*, 30, 582–600. https://doi.org/10.1080/027868299304435
 - Virkkula, A., Ahlquist, N. C., Covert, D. S., Arnott, W. P., Sheridan, P. J., Quinn, P. K., and Coffman, D. J. (2005). Modification, calibration and a field test of an instrument for measuring light absorption by particles. *Aerosol Science and Technology*, 39(1), 68–83. https://doi.org/10.1080/027868290901963
 - Virkkula, A. (2010). Correction of the calibration of the 3-wavelength particle soot absorption photometer (3λ PSAP). *Aerosol Science and Technology*, 44(8), 706–712. https://doi.org/10.1080/02786826.2010.482110
-- Virkkula, A., et al. (2022). Aerosol optical properties calculated from size distributions, filter samples and absorption photometer data at Dome C, Antarctica, and their relationships with seasonal cycles of sources. *Atmospheric Chemistry and Physics*, 22(7), 5033–5069.
+- Virkkula, A., et al. (2022). Aerosol optical properties calculated from size distributions, filter samples and absorption photometer data at Dome C, Antarctica, and their relationships with seasonal cycles of sources. *Atmospheric Chemistry and Physics*, 22(7), 5033–5069. https://acp.copernicus.org/articles/22/5033/2022
 
 ## License
 

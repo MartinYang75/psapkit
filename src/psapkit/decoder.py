@@ -1,8 +1,6 @@
 """Pure-Python decoder for three-band PSAP hexadecimal telemetry."""
 from __future__ import annotations
 
-import re
-
 
 def _payload(line: str) -> str:
     start = line.find('"')
