@@ -1,4 +1,12 @@
-"""Non-destructive L1.5 to L2 quality flags and transient detection."""
+"""Non-destructive L1.5-to-L2 quality-control screening and transient detection.
+
+Evaluates sample flow (< 0.5 L/min), filter transmittance (< 0.70), 10-min
+spikes, static or epoch-specific station wind-sector contamination, calm winds
+(< 2.0 m/s), separate PSAP/nephelometer maintenance blacklists, and decoupled
+multi-scale Hampel + Isolation Forest transient plumes on PSAP green
+absorption (``sigma_b1999_nsc_green``). Also packs all 18 canonical QC bits into
+a 5-digit uppercase hexadecimal string (``qc_flags_hex``).
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -29,7 +37,69 @@ CANONICAL_FLAG_BITS: tuple[str, ...] = (
     "flag_rapid_transient",
     "flag_bsc_gt_sca",
     "flag_rayleigh_leak",
+    "flag_had_zero_check",
+    "flag_had_span_check",
     "flag_clean_joint",
+)
+
+PSAP_SCREENING_SIGNAL_CANDIDATES: tuple[str, ...] = (
+    "sigma_b1999_nsc_green",
+    "sigma_b1999_green_q_corrected",  # legacy pre-v0.2.0 nsc alias only
+    "sigma_0_green_q_corrected",
+    "sigma_0_q_corrected_green",
+    "sigma_0_green",
+)
+
+_NEPHE_CONTEXT_COLS: frozenset[str] = frozenset({
+    "sca_450", "sca_525", "sca_635",
+    "SCA450_L2", "SCA525_L2", "SCA635_L2",
+    "bsc_450", "bsc_525", "bsc_635",
+    "BSC450_L2", "BSC525_L2", "BSC635_L2",
+    "n_zero_rows", "n_span_rows",
+    "flag_bsc_gt_sca", "is_rayleigh_leak_suspect", "flag_rayleigh_leak",
+    "flag_had_zero_check", "flag_had_span_check",
+})
+
+_NEPHE_FLAG_COLS: frozenset[str] = frozenset({
+    "flag_has_nephe",
+    "flag_nephe_blacklist",
+    "flag_bsc_gt_sca",
+    "flag_rayleigh_leak",
+    "flag_had_zero_check",
+    "flag_had_span_check",
+    "flag_clean_nephe",
+    "flag_clean_joint",
+})
+
+CANONICAL_L2_COLUMN_ORDER: tuple[str, ...] = (
+    "timestamp",
+    "spot_id",
+    "flow_lpm_q_corrected",
+    "tr_recomputed_blue", "tr_recomputed_green", "tr_recomputed_red",
+    "sigma_0_blue", "sigma_0_green", "sigma_0_red",
+    "sigma_0_blue_q_corrected", "sigma_0_green_q_corrected", "sigma_0_red_q_corrected",
+    "sigma_0_q_corrected_blue", "sigma_0_q_corrected_green", "sigma_0_q_corrected_red",
+    "sigma_b1999_nsc_blue", "sigma_b1999_nsc_green", "sigma_b1999_nsc_red",
+    "sigma_b1999_blue_q_corrected", "sigma_b1999_green_q_corrected", "sigma_b1999_red_q_corrected",
+    "sigma_b1999_blue", "sigma_b1999_green", "sigma_b1999_red",
+    "sigma_v2010_blue", "sigma_v2010_green", "sigma_v2010_red",
+    "sca_450", "sca_525", "sca_635",
+    "bsc_450", "bsc_525", "bsc_635",
+    "sca_467_interp", "sca_530_interp", "sca_660_interp",
+    "ssa_b1999_blue", "ssa_b1999_green", "ssa_b1999_red",
+    "ssa_v2010_blue", "ssa_v2010_green", "ssa_v2010_red",
+    "sae_450_525", "sae_450_635", "sae_525_635",
+    "aae_b1999_nsc_467_660", "aae_b1999_467_660", "aae_v2010_467_660",
+    "ws", "wd", "temp", "pressure", "aurora_rh",
+    "flag_has_psap", "flag_has_nephe", "flag_has_meteo",
+    "flag_low_flow", "flag_tr_low", "flag_spike_10m",
+    "flag_wd_contam_1m", "flag_wd_contam_1h", "flag_wd_contam",
+    "flag_ws_low", "flag_wind_contam",
+    "flag_psap_blacklist", "flag_nephe_blacklist",
+    "flag_rapid_transient", "flag_bsc_gt_sca", "flag_rayleigh_leak",
+    "flag_had_zero_check", "flag_had_span_check",
+    "flag_clean_psap", "flag_clean_nephe", "flag_clean_joint",
+    "qc_flags_hex",
 )
 
 TRANSIENT_DIAGNOSTIC_COLS: tuple[str, ...] = (
@@ -47,6 +117,44 @@ TRANSIENT_DIAGNOSTIC_COLS: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class ScreeningConfig:
+    """Configuration for PSAP and Aurora 3000 L2 QA/QC screening rules.
+
+    Controls physical thresholds (flow rate, transmittance, wind speed, and
+    wind-direction contamination sectors), manual blacklist sources,
+    multi-scale Hampel / Isolation Forest transient-screening parameters,
+    hexadecimal flag packing, and canonical output column pruning.
+
+    Attributes
+    ----------
+    min_flow_lpm : float, optional
+        Minimum valid PSAP flow rate (L/min); lower or null values raise
+        ``flag_low_flow``.
+    tr_low_threshold : float, optional
+        Informational low-transmittance cutoff raising ``flag_tr_low``
+        (excluded from ``flag_clean_psap`` only when ``enable_tr_screening``
+        is ``True``).
+    wd_contam_sector : tuple of (float, float), optional
+        Default station contamination wind-direction sector ``(min_deg, max_deg)``
+        in degrees (0-360).
+    min_wind_speed : float, optional
+        Minimum hourly vector wind speed (m/s) before ``flag_ws_low`` triggers.
+    enable_transient_screening : bool, optional
+        Whether to execute :func:`detect_rapid_transients`.
+    wd_contam_sectors : tuple or None, optional
+        Optional dated ``(start_time, (min_deg, max_deg))`` epoch schedule.
+    wd_contam_mode : {'1m', '1h'}, optional
+        Active wind-direction flag used in ``flag_wind_contam``.
+    psap_blacklist : str, pathlib.Path, polars.DataFrame, or None, optional
+        Half-open ``[start_time, end_time)`` PSAP fault/maintenance intervals.
+    nephe_blacklist : str, pathlib.Path, polars.DataFrame, or None, optional
+        Half-open ``[start_time, end_time)`` nephelometer fault intervals.
+    pack_flags_hex : bool, optional
+        Whether to emit 5-digit hex bitmask column ``qc_flags_hex``.
+    compact_output : bool, optional
+        Prune internal screening intermediates and omit nephelometer/joint
+        columns when no nephelometer context is present.
+    """
+
     min_flow_lpm: float = 0.5
     tr_low_threshold: float = 0.70
     wd_contam_sector: tuple[float, float] = (20.0, 110.0)
@@ -95,6 +203,7 @@ class ScreeningConfig:
     include_meteo_cols: bool = True
     pack_flags_hex: bool = False
     drop_packed_flags: bool = False
+    compact_output: bool = True
 
     def __post_init__(self):
         if len(self.hampel_windows) != 3 or len(self.hampel_min_samples) != 3:
@@ -108,7 +217,22 @@ class ScreeningConfig:
 
     @classmethod
     def dome_c_default(cls, post2014_sector: tuple[float, float] = (20.0, 120.0)) -> "ScreeningConfig":
-        """Return the Dome C screening preset with 2008-2013 (20-110) and 2014+ sector."""
+        """Return the Dome C multi-epoch wind-sector screening preset.
+
+        Applies ``(20.0, 110.0)`` deg prior to 2014-01-01 and ``post2014_sector``
+        thereafter.
+
+        Parameters
+        ----------
+        post2014_sector : tuple of (float, float), optional
+            Contaminated wind-direction bounds (deg) applied from 2014-01-01
+            onward.
+
+        Returns
+        -------
+        ScreeningConfig
+            Configured Dome C screening preset.
+        """
         return cls(
             wd_contam_sector=(20.0, 110.0),
             wd_contam_sectors=(
@@ -124,11 +248,33 @@ def encode_flags_hex(
     out_col: str = "qc_flags_hex",
     drop_bool_cols: bool = False,
 ) -> pl.DataFrame:
-    """Pack boolean flag columns into a zero-padded uppercase hexadecimal bitmask column."""
+    """Pack boolean QC flag columns into a hexadecimal bitmask column.
+
+    Encodes each column in ``flag_cols`` as bit ``k`` (``1 << k``) into a
+    zero-padded uppercase hexadecimal string (width >= 4 hex digits; 5 digits
+    for the 18 canonical flags in :data:`CANONICAL_FLAG_BITS`).
+
+    Parameters
+    ----------
+    df : polars.DataFrame
+        Input L2 DataFrame containing boolean QC flag columns.
+    flag_cols : tuple of str, optional
+        Ordered bit definitions matching bit positions ``0..len-1``.
+    out_col : str, optional
+        Output column name for the hexadecimal bitmask string.
+    drop_bool_cols : bool, optional
+        Drop individual boolean columns listed in ``flag_cols`` after encoding.
+
+    Returns
+    -------
+    polars.DataFrame
+        DataFrame with the added ``out_col`` hexadecimal column.
+    """
     if len(flag_cols) > 64:
         raise ValueError("encode_flags_hex supports at most 64 flag columns")
     width = max(4, (len(flag_cols) + 3) // 4)
     masks = np.zeros(df.height, dtype=np.uint64)
+    # Accumulate bit k as (1 << k) in uint64 to support up to 64 QC flags.
     for bit_idx, col_name in enumerate(flag_cols):
         if col_name in df.columns:
             arr = df[col_name].cast(pl.Boolean).fill_null(False).to_numpy().astype(np.uint64)
@@ -147,7 +293,23 @@ def decode_flags_hex(
     flag_cols: tuple[str, ...] = CANONICAL_FLAG_BITS,
     col: str = "qc_flags_hex",
 ) -> pl.DataFrame:
-    """Unpack hexadecimal bitmask column back into boolean flag columns."""
+    """Unpack a hexadecimal QC bitmask back into individual boolean columns.
+
+    Parameters
+    ----------
+    hex_series_or_df : polars.DataFrame or polars.Series
+        Either a DataFrame holding ``col`` or a standalone hexadecimal Series.
+    flag_cols : tuple of str, optional
+        Ordered flag names matching bit positions ``0..len-1``.
+    col : str, optional
+        Column name to decode when ``hex_series_or_df`` is a DataFrame.
+
+    Returns
+    -------
+    polars.DataFrame
+        DataFrame containing the unpacked boolean QC columns (or augmented input
+        DataFrame when a DataFrame was supplied).
+    """
     if len(flag_cols) > 64:
         raise ValueError("decode_flags_hex supports at most 64 flag columns")
     if isinstance(hex_series_or_df, pl.DataFrame):
@@ -192,10 +354,34 @@ def detect_rapid_transients(
     candidate_col: str = "flag_base_candidate",
     include_diagnostics: bool | None = None,
 ) -> pl.DataFrame:
-    """Run multi-scale Hampel, Isolation Forest and bidirectional plume propagation.
+    """Detect rapid local pollution spikes and plumes in PSAP green absorption.
 
-    Missing hours are represented on a continuous hourly grid, so window sizes
-    always describe elapsed hours rather than only observed samples.
+    Evaluates multi-scale Hampel z-scores (13 h local, 73 h synoptic, 361 h
+    background) on a continuous hourly grid, trains an Isolation Forest
+    outlier model on five temporal shape features across pre-screened clean
+    candidates, and applies bidirectional plume propagation near wind/flow
+    contamination clusters (``near_contam_24h``).
+
+    Parameters
+    ----------
+    df : polars.DataFrame
+        PSAP hourly or sub-hourly DataFrame with ``timestamp`` and a PSAP-only
+        green absorption signal (Mm^-1).
+    config : ScreeningConfig or None, optional
+        Hampel window, Isolation Forest, and plume propagation thresholds.
+    signal_col : str or None, optional
+        Explicit absorption column name (Mm^-1); defaults to first match in
+        :data:`PSAP_SCREENING_SIGNAL_CANDIDATES`.
+    candidate_col : str, optional
+        Boolean mask column identifying pre-screened background candidates.
+    include_diagnostics : bool or None, optional
+        Whether to append intermediate diagnostic columns (rolling medians,
+        z-scores, and ``iforest_prob``) to the output.
+
+    Returns
+    -------
+    polars.DataFrame
+        Input DataFrame with ``flag_rapid_transient`` and optional diagnostics.
     """
     cfg = config or ScreeningConfig()
     inc_diag = cfg.include_transient_diagnostics if include_diagnostics is None else bool(include_diagnostics)
@@ -206,15 +392,7 @@ def detect_rapid_transients(
         return df.with_columns(empty_cols)
     if "timestamp" not in df.columns:
         raise ValueError("Transient screening requires timestamp")
-    signal = signal_col or next((c for c in (
-        "sigma_stp_green",
-        "sigma_b1999_green_q_corrected",
-        "sigma_b1999_green",
-        "sigma_b1999_nsc_green",
-        "sigma_0_green_q_corrected",
-        "sigma_0_q_corrected_green",
-        "sigma_0_green",
-    ) if c in df.columns), None)
+    signal = signal_col or next((c for c in PSAP_SCREENING_SIGNAL_CANDIDATES if c in df.columns), None)
     if signal is None:
         raise ValueError("Transient screening requires a green absorption signal")
     if candidate_col not in df.columns:
@@ -225,6 +403,7 @@ def detect_rapid_transients(
     source = source.group_by("timestamp").agg(pl.col("_signal").mean(), pl.col("_candidate").any()).sort("timestamp")
     start = source["timestamp"].min().replace(minute=0, second=0, microsecond=0)
     end = source["timestamp"].max().replace(minute=0, second=0, microsecond=0)
+    # Continuous 1-h grid ensures rolling windows span elapsed hours across gaps.
     grid = pl.DataFrame({"timestamp": pl.datetime_range(start, end, interval="1h", eager=True)})
     grid = grid.join(source, on="timestamp", how="left").sort("timestamp").with_columns(
         pl.when(pl.col("_candidate").fill_null(False)).then(pl.col("_signal")).otherwise(None).alias("s_base")
@@ -252,6 +431,7 @@ def detect_rapid_transients(
     ]).with_columns([
         pl.coalesce("med_73h", "_mon_med").alias("med_73h"),
         pl.coalesce("mad_73h", "_mon_mad").alias("mad_73h"),
+        # Normal-consistent MAD scale (1.4826 * MAD) floored at instrumental noise.
         pl.max_horizontal(1.4826 * pl.min_horizontal(pl.col("mad_13h"), pl.col("mad_73h")), cfg.noise_floor).alias("scale_local"),
         pl.max_horizontal(1.4826 * pl.col("mad_73h"), cfg.noise_floor).alias("scale_synoptic"),
         pl.max_horizontal(1.4826 * pl.col("mad_361h"), cfg.noise_floor).alias("scale_361h"),
@@ -267,6 +447,7 @@ def detect_rapid_transients(
         ((base - 0.5 * (prev + nxt)) / pl.col("scale_local")).alias("turnaround_z"),
         pl.max_horizontal((base - prev).abs() / pl.col("scale_synoptic"), (base - nxt).abs() / pl.col("scale_synoptic")).alias("oscillation_z"),
     ])
+    # Mark hours adjacent to wind/flow/blacklist clusters (null PSAP gaps = 0).
     contaminated = (~pl.col("_candidate").fill_null(True)).cast(pl.Int32)
     grid = grid.with_columns((contaminated.rolling_sum(window_size=cfg.gap_window, min_samples=1, center=True) >= cfg.gap_min_contaminated).alias("_gap_seed"))
     grid = grid.with_columns(pl.col("_gap_seed").cast(pl.Int32).rolling_max(window_size=cfg.gap_proximity_window, min_samples=1, center=True).cast(pl.Boolean).alias("near_contam_24h"))
@@ -286,6 +467,7 @@ def detect_rapid_transients(
         valid = grid.filter(pl.col("hampel_z_local").is_not_null())
         all_features = valid.select(feature_cols).fill_nan(0).fill_null(0).to_numpy()
         scores = fit.decision_function(all_features)
+        # Invert and min-max normalize IF decision score so higher => more anomalous.
         low, high = float(scores.min()), float(scores.max())
         probability = (high - scores) / (high - low) if high > low else np.zeros_like(scores)
         probability = np.clip(probability, 0.0, 1.0)
@@ -397,19 +579,80 @@ def _eval_blacklist(
     return pl.Series(out_col, flags, dtype=pl.Boolean)
 
 
+def _has_nephe_context(df: pl.DataFrame, cfg: ScreeningConfig) -> bool:
+    """Return True when nephelometer columns or blacklist are supplied."""
+    return (cfg.nephe_blacklist is not None) or any(c in _NEPHE_CONTEXT_COLS for c in df.columns)
+
+
+def _select_canonical_l2_columns(
+    df: pl.DataFrame,
+    cfg: ScreeningConfig,
+    *,
+    has_nephe_ctx: bool,
+) -> pl.DataFrame:
+    """Order and prune L2 output into the shared canonical PSAP or integrated layout."""
+    ordered = list(CANONICAL_L2_COLUMN_ORDER)
+    if not has_nephe_ctx:
+        ordered = [c for c in ordered if c not in _NEPHE_FLAG_COLS]
+    if cfg.include_transient_diagnostics:
+        ordered.extend(c for c in TRANSIENT_DIAGNOSTIC_COLS if c not in ordered)
+    final_cols = [c for c in ordered if c in df.columns]
+    return df.select(final_cols)
+
+
 def process_l1_5_to_l2(
     df_l1_5: pl.DataFrame,
     meteo_df: pl.DataFrame | None = None,
     config: ScreeningConfig | None = None,
     output_path=None,
 ) -> pl.DataFrame:
-    """Add screening flags while preserving source numeric values and rows."""
+    """Apply non-destructive QA/QC screening flags to PSAP L1.5 or joint data.
+
+    Evaluates flow, low-transmittance, 10-min spike, wind-sector/calm-wind,
+    separate PSAP/nephelometer blacklists, and decoupled PSAP-only transient
+    plume screening without modifying or dropping underlying optical numbers.
+
+    Parameters
+    ----------
+    df_l1_5 : polars.DataFrame
+        PSAP L1.5 (or pre-joined PSAP + Aurora) hourly/minute DataFrame.
+    meteo_df : polars.DataFrame or None, optional
+        Optional meteorology DataFrame providing ``ws`` (m/s), ``wd`` (deg),
+        ``temp`` (deg C or K), ``pressure`` (hPa), and ``has_wd_contam_1m``.
+    config : ScreeningConfig or None, optional
+        Screening thresholds, blacklists, and output layout controls.
+    output_path : str, pathlib.Path, or None, optional
+        Optional ``.parquet`` or ``.csv`` output path.
+
+    Returns
+    -------
+    polars.DataFrame
+        L2 DataFrame with boolean screening flags, optional ``qc_flags_hex``,
+        and canonical column ordering when ``compact_output=True``.
+    """
+    from .absorption import compute_angstrom_exponents
+
     cfg = config or ScreeningConfig()
     df = df_l1_5.sort("timestamp")
+    has_nephe_ctx = _has_nephe_context(df, cfg)
+
+    if (
+        "flow_lpm_q_corrected" not in df.columns
+        and any(c in df.columns for c in ("q_corrected", "flow_lpm"))
+    ):
+        flow_fallback = [pl.col(c).cast(pl.Float64) for c in ("q_corrected", "flow_lpm") if c in df.columns]
+        if flow_fallback:
+            df = df.with_columns(pl.coalesce(flow_fallback).alias("flow_lpm_q_corrected"))
+
+    if (
+        "aae_b1999_nsc_467_660" not in df.columns
+        and {"sigma_b1999_nsc_blue", "sigma_b1999_nsc_red"}.issubset(df.columns)
+    ):
+        df = compute_angstrom_exponents(df)
+
     if df.is_empty():
         additions = {
             "flag_has_psap": pl.Boolean,
-            "flag_has_nephe": pl.Boolean,
             "flag_has_meteo": pl.Boolean,
             "flag_low_flow": pl.Boolean,
             "flag_tr_low": pl.Boolean,
@@ -421,23 +664,31 @@ def process_l1_5_to_l2(
             "flag_wind_contam": pl.Boolean,
             "flag_non_positive": pl.Boolean,
             "flag_psap_blacklist": pl.Boolean,
-            "flag_nephe_blacklist": pl.Boolean,
             "flag_manual_blacklist": pl.Boolean,
             "flag_base_candidate": pl.Boolean,
             "flag_rapid_transient": pl.Boolean,
             "flag_transient": pl.Boolean,
-            "flag_bsc_gt_sca": pl.Boolean,
-            "flag_rayleigh_leak": pl.Boolean,
             "flag_clean_background": pl.Boolean,
             "flag_clean_psap": pl.Boolean,
-            "flag_clean_nephe": pl.Boolean,
-            "flag_clean_joint": pl.Boolean,
         }
+        if has_nephe_ctx:
+            additions.update({
+                "flag_has_nephe": pl.Boolean,
+                "flag_nephe_blacklist": pl.Boolean,
+                "flag_bsc_gt_sca": pl.Boolean,
+                "flag_rayleigh_leak": pl.Boolean,
+                "flag_had_zero_check": pl.Boolean,
+                "flag_had_span_check": pl.Boolean,
+                "flag_clean_nephe": pl.Boolean,
+                "flag_clean_joint": pl.Boolean,
+            })
         missing = {name: dtype for name, dtype in additions.items() if name not in df.columns}
         if missing:
             df = df.with_columns([pl.Series(name, [], dtype=dtype) for name, dtype in missing.items()])
         if cfg.pack_flags_hex:
             df = encode_flags_hex(df, flag_cols=CANONICAL_FLAG_BITS, out_col="qc_flags_hex", drop_bool_cols=cfg.drop_packed_flags)
+        if cfg.compact_output:
+            df = _select_canonical_l2_columns(df, cfg, has_nephe_ctx=has_nephe_ctx)
         _save(df, output_path)
         return df
 
@@ -536,37 +787,23 @@ def process_l1_5_to_l2(
 
     df = df.with_columns(exprs)
     psap_bl_series = _eval_blacklist(df, (cfg.psap_blacklist, cfg.manual_blacklist), "flag_psap_blacklist")
-    nephe_bl_series = _eval_blacklist(df, (cfg.nephe_blacklist,), "flag_nephe_blacklist")
-    df = df.with_columns([
-        psap_bl_series,
-        psap_bl_series.alias("flag_manual_blacklist"),
-        nephe_bl_series,
-    ])
+    bl_cols: list[pl.Series] = [psap_bl_series]
+    if not cfg.compact_output:
+        bl_cols.append(psap_bl_series.alias("flag_manual_blacklist"))
+    if has_nephe_ctx:
+        bl_cols.append(_eval_blacklist(df, (cfg.nephe_blacklist,), "flag_nephe_blacklist"))
+    df = df.with_columns(bl_cols)
 
-    sig_candidates = [
-        c for c in (
-            "sigma_b1999_green_q_corrected",
-            "sigma_stp_green",
-            "sigma_b1999_green",
-            "sigma_b1999_nsc_green",
-            "sigma_0_green_q_corrected",
-            "sigma_0_q_corrected_green",
-            "sigma_0_green",
-        )
-        if c in df.columns
-    ]
-    if sig_candidates:
-        signal_col_name = "_screen_signal"
-        df = df.with_columns(pl.coalesce([pl.col(c).cast(pl.Float64) for c in sig_candidates]).alias(signal_col_name))
-    else:
-        signal_col_name = None
+    # Strictly PSAP-only green absorption column (never Aurora-dependent)
+    signal_col_name = next((c for c in PSAP_SCREENING_SIGNAL_CANDIDATES if c in df.columns), None)
 
     has_psap = pl.all_horizontal([pl.col(c).is_not_null() for c in tr_cols]) if tr_cols else pl.lit(True)
     if signal_col_name is not None:
-        has_psap = has_psap & pl.col(signal_col_name).is_not_null() & pl.col(signal_col_name).is_finite()
+        sig_expr = pl.col(signal_col_name).cast(pl.Float64)
+        has_psap = has_psap & sig_expr.is_not_null() & sig_expr.is_finite()
 
     flag_spike_10m = pl.col("spike_10m").fill_null(False) if "spike_10m" in df.columns else pl.lit(False)
-    flag_non_positive = (pl.col(signal_col_name) <= 0.0).fill_null(False) if signal_col_name is not None else pl.lit(False)
+    flag_non_positive = (pl.col(signal_col_name).cast(pl.Float64) <= 0.0).fill_null(False) if signal_col_name is not None else pl.lit(False)
 
     base_candidate = (
         has_psap
@@ -586,73 +823,121 @@ def process_l1_5_to_l2(
     ])
 
     if cfg.enable_transient_screening and signal_col_name is not None:
-        df = detect_rapid_transients(
-            df,
+        psap_presence_cols = [
+            c
+            for c in dict.fromkeys((
+                "spot_id", "n_valid", "flow_lpm", "flow_lpm_q_corrected", "q_corrected", "fq", "spike_10m",
+                *(f"tr_recomputed_{b}" for b in ("blue", "green", "red")),
+                *(f"tr_{b}" for b in ("blue", "green", "red")),
+                *(f"sigma_0_{b}" for b in ("blue", "green", "red")),
+                *(f"sigma_0_{b}_q_corrected" for b in ("blue", "green", "red")),
+                *(f"sigma_0_q_corrected_{b}" for b in ("blue", "green", "red")),
+                *(f"sigma_b1999_nsc_{b}" for b in ("blue", "green", "red")),
+                signal_col_name,
+            ))
+            if c in df.columns
+        ]
+        # Exclude pure Nephe-only padded timestamps where all PSAP-native columns are null
+        psap_present_df = (
+            df.filter(pl.any_horizontal([pl.col(c).is_not_null() for c in psap_presence_cols]))
+            if psap_presence_cols
+            else df
+        )
+        transient_res = detect_rapid_transients(
+            psap_present_df.select(["timestamp", signal_col_name, "flag_base_candidate"]),
             cfg,
             signal_col=signal_col_name,
             include_diagnostics=cfg.include_transient_diagnostics,
         )
-        transient = pl.col("flag_rapid_transient").fill_null(False)
+        diag_cols = [c for c in TRANSIENT_DIAGNOSTIC_COLS if cfg.include_transient_diagnostics and c in transient_res.columns]
+        drop_existing = [c for c in (*diag_cols, "flag_rapid_transient") if c in df.columns]
+        if drop_existing:
+            df = df.drop(drop_existing)
+        df = df.join(
+            transient_res.select(["timestamp", *diag_cols, "flag_rapid_transient"]),
+            on="timestamp",
+            how="left",
+        ).with_columns(pl.col("flag_rapid_transient").fill_null(False))
+        transient = pl.col("flag_rapid_transient")
     else:
         df = df.with_columns(pl.lit(False).alias("flag_rapid_transient"))
         transient = pl.lit(False)
-    if signal_col_name is not None and signal_col_name in df.columns:
-        df = df.drop(signal_col_name)
-
-    nephe_sca_cols = [
-        next((c for c in (f"sca_{wl}", f"SCA{wl}_L2") if c in df.columns), None)
-        for wl in (450, 525, 635)
-    ]
-    if all(nephe_sca_cols):
-        flag_has_nephe = pl.all_horizontal([pl.col(c).is_not_null() & pl.col(c).is_finite() for c in nephe_sca_cols if c is not None]).fill_null(False)
-    else:
-        flag_has_nephe = pl.lit(False)
-
-    if "flag_bsc_gt_sca" in df.columns:
-        flag_bsc_gt_sca = pl.col("flag_bsc_gt_sca").fill_null(False)
-    else:
-        bsc_checks = []
-        for wl in (450, 525, 635):
-            sc = next((c for c in (f"sca_{wl}", f"SCA{wl}_L2") if c in df.columns), None)
-            bc = next((c for c in (f"bsc_{wl}", f"BSC{wl}_L2") if c in df.columns), None)
-            if sc and bc:
-                bsc_checks.append((pl.col(bc) > pl.col(sc)).fill_null(False))
-        flag_bsc_gt_sca = pl.any_horizontal(bsc_checks).fill_null(False) if bsc_checks else pl.lit(False)
-
-    if "flag_rayleigh_leak" in df.columns:
-        flag_rayleigh_leak = pl.col("flag_rayleigh_leak").fill_null(False)
-    elif "is_rayleigh_leak_suspect" in df.columns:
-        flag_rayleigh_leak = pl.col("is_rayleigh_leak_suspect").fill_null(False)
-    else:
-        flag_rayleigh_leak = pl.lit(False)
 
     clean_psap = pl.col("flag_base_candidate") & (~transient)
     if cfg.enable_tr_screening:
         clean_psap = clean_psap & (~pl.col("flag_tr_low"))
 
-    clean_nephe = (
-        flag_has_nephe
-        & (~pl.col("flag_wind_contam"))
-        & (~pl.col("flag_nephe_blacklist"))
-        & (~flag_bsc_gt_sca)
-        & (~flag_rayleigh_leak)
-    )
-    if "l2_qc_flag" in df.columns:
-        clean_nephe = clean_nephe & (pl.col("l2_qc_flag").fill_null(0) == 0)
-    if meteo_df is not None and cfg.enable_wind_screening:
-        clean_nephe = clean_nephe & pl.col("flag_has_meteo")
+    out_cols: list[pl.Expr] = [clean_psap.fill_null(False).alias("flag_clean_psap")]
+    if not cfg.compact_output:
+        out_cols.extend([
+            transient.alias("flag_transient"),
+            clean_psap.fill_null(False).alias("flag_clean_background"),
+        ])
 
-    df = df.with_columns([
-        transient.alias("flag_transient"),
-        flag_has_nephe.alias("flag_has_nephe"),
-        flag_bsc_gt_sca.alias("flag_bsc_gt_sca"),
-        flag_rayleigh_leak.alias("flag_rayleigh_leak"),
-        clean_psap.fill_null(False).alias("flag_clean_background"),
-        clean_psap.fill_null(False).alias("flag_clean_psap"),
-        clean_nephe.fill_null(False).alias("flag_clean_nephe"),
-    ]).with_columns(
-        (pl.col("flag_clean_psap") & pl.col("flag_clean_nephe")).alias("flag_clean_joint")
-    )
+    if has_nephe_ctx:
+        nephe_sca_cols = [
+            next((c for c in (f"sca_{wl}", f"SCA{wl}_L2") if c in df.columns), None)
+            for wl in (450, 525, 635)
+        ]
+        if all(nephe_sca_cols):
+            flag_has_nephe = pl.all_horizontal(
+                [pl.col(c).is_not_null() & pl.col(c).is_finite() for c in nephe_sca_cols if c is not None]
+            ).fill_null(False)
+        else:
+            flag_has_nephe = pl.lit(False)
+
+        if "flag_bsc_gt_sca" in df.columns:
+            flag_bsc_gt_sca = pl.col("flag_bsc_gt_sca").fill_null(False)
+        else:
+            bsc_checks = []
+            for wl in (450, 525, 635):
+                sc = next((c for c in (f"sca_{wl}", f"SCA{wl}_L2") if c in df.columns), None)
+                bc = next((c for c in (f"bsc_{wl}", f"BSC{wl}_L2") if c in df.columns), None)
+                if sc and bc:
+                    bsc_checks.append((pl.col(bc) > pl.col(sc)).fill_null(False))
+            flag_bsc_gt_sca = pl.any_horizontal(bsc_checks).fill_null(False) if bsc_checks else pl.lit(False)
+
+        if "flag_rayleigh_leak" in df.columns:
+            flag_rayleigh_leak = pl.col("flag_rayleigh_leak").fill_null(False)
+        elif "is_rayleigh_leak_suspect" in df.columns:
+            flag_rayleigh_leak = pl.col("is_rayleigh_leak_suspect").fill_null(False)
+        else:
+            flag_rayleigh_leak = pl.lit(False)
+
+        clean_nephe = (
+            flag_has_nephe
+            & (~pl.col("flag_wind_contam"))
+            & (~pl.col("flag_nephe_blacklist"))
+            & (~flag_bsc_gt_sca)
+            & (~flag_rayleigh_leak)
+        )
+        if "l2_qc_flag" in df.columns:
+            clean_nephe = clean_nephe & (pl.col("l2_qc_flag").fill_null(0) == 0)
+        if meteo_df is not None and cfg.enable_wind_screening:
+            clean_nephe = clean_nephe & pl.col("flag_has_meteo")
+
+        had_zero_expr = (
+            (pl.col("n_zero_rows") > 0).fill_null(False)
+            if "n_zero_rows" in df.columns
+            else (pl.col("flag_had_zero_check").fill_null(False) if "flag_had_zero_check" in df.columns else pl.lit(False))
+        )
+        had_span_expr = (
+            (pl.col("n_span_rows") > 0).fill_null(False)
+            if "n_span_rows" in df.columns
+            else (pl.col("flag_had_span_check").fill_null(False) if "flag_had_span_check" in df.columns else pl.lit(False))
+        )
+        out_cols.extend([
+            flag_has_nephe.alias("flag_has_nephe"),
+            flag_bsc_gt_sca.alias("flag_bsc_gt_sca"),
+            flag_rayleigh_leak.alias("flag_rayleigh_leak"),
+            had_zero_expr.alias("flag_had_zero_check"),
+            had_span_expr.alias("flag_had_span_check"),
+            clean_nephe.fill_null(False).alias("flag_clean_nephe"),
+        ])
+
+    df = df.with_columns(out_cols)
+    if has_nephe_ctx:
+        df = df.with_columns((pl.col("flag_clean_psap") & pl.col("flag_clean_nephe")).alias("flag_clean_joint"))
 
     if cfg.pack_flags_hex:
         df = encode_flags_hex(
@@ -661,6 +946,9 @@ def process_l1_5_to_l2(
             out_col="qc_flags_hex",
             drop_bool_cols=cfg.drop_packed_flags,
         )
+
+    if cfg.compact_output:
+        df = _select_canonical_l2_columns(df, cfg, has_nephe_ctx=has_nephe_ctx)
 
     _save(df, output_path)
     return df

@@ -1,4 +1,9 @@
-"""End-to-end PSAP and integrated PSAP+Nephelometer workflows."""
+"""End-to-end PSAP and harmonized PSAP-nephelometer hourly workflows.
+
+Orchestrates standalone L0-to-L2 PSAP processing (:func:`run_psap_workflow`)
+and full-outer alignment of PSAP L1.5, Aurora 3000 nephelometer L2, and
+meteorology into a unified L2 dataset (:func:`build_integrated_hourly_dataset`).
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,19 +16,36 @@ from .absorption import (
     AbsorptionConfig,
     apply_bond1999_correction,
     apply_virkkula2010_correction,
+    compute_angstrom_exponents,
     interpolate_scattering_to_psap,
 )
 from .calibration import FlowCalibrationConfig, process_l1_to_l1_5
 from .pipeline import _save, process_raw_to_l1
 from .screening import (
-    TRANSIENT_DIAGNOSTIC_COLS,
     ScreeningConfig,
+    _has_nephe_context,
+    _select_canonical_l2_columns,
     process_l1_5_to_l2,
 )
 
 
 @dataclass
 class WorkflowResult:
+    """Container holding intermediate and final tables from :func:`run_psap_workflow`.
+
+    Attributes
+    ----------
+    l1 : polars.DataFrame
+        1-minute raw-parsed L1 PSAP telemetry table.
+    l1_5 : polars.DataFrame
+        Calibrated L1.5 absorption DataFrame at target resolution.
+    l2 : polars.DataFrame
+        Screened L2 PSAP DataFrame with QA/QC flags.
+    spot_summary : polars.DataFrame
+        Per-``spot_id`` summary of start/end timestamps, minute counts, and
+        initial/final green transmittance (``tr_recomputed_green``).
+    """
+
     l1: pl.DataFrame
     l1_5: pl.DataFrame
     l2: pl.DataFrame
@@ -69,7 +91,45 @@ def build_integrated_hourly_dataset(
     default_sae: float = 1.3,
     output_path: str | Path | None = None,
 ) -> pl.DataFrame:
-    """Align hourly PSAP L1.5, Aurora L2 1h, and meteo 1h into a clean integrated L2 product."""
+    """Align hourly PSAP L1.5, Aurora 3000 L2, and meteorology into joint L2 data.
+
+    Performs a full-outer join on UTC timestamps across PSAP and nephelometer
+    series, preserves raw Aurora RH (``aurora_rh`` in %) and calibration-check
+    counts, interpolates nephelometer scattering (450/525/635 nm) to PSAP
+    wavelengths (467/530/660 nm), applies Bond et al. (1999) and Virkkula
+    (2010) corrections, derives SSA/SAE/AAE intensive parameters, applies
+    decoupled QA/QC screening flags, and formats output columns canonically.
+
+    Parameters
+    ----------
+    psap_df : polars.DataFrame or None, optional
+        Hourly PSAP L1.5 DataFrame (absorption coefficients in Mm^-1, flow in
+        L/min).
+    nephe_df : polars.DataFrame or None, optional
+        Hourly Aurora 3000 L2 DataFrame (``SCA*_L2``/``BSC*_L2`` in Mm^-1,
+        ``RH_mean`` in %, check row counts).
+    meteo_df : polars.DataFrame or None, optional
+        Hourly meteorology DataFrame with wind speed (m/s), wind direction
+        (deg), temperature (deg C or K), and pressure (hPa).
+    absorption_config : AbsorptionConfig or None, optional
+        Parameters controlling Bond (1999) and Virkkula (2010) corrections.
+    screening_config : ScreeningConfig or None, optional
+        QA/QC thresholds, separate PSAP/nephelometer blacklists, and hex packing
+        controls.
+    clamp_sae : tuple of (float, float), optional
+        Bounds ``(min_sae, max_sae)`` applied during scattering wavelength
+        interpolation.
+    default_sae : float, optional
+        Fallback Scattering Angstrom Exponent when multi-band pairs are missing.
+    output_path : str, pathlib.Path, or None, optional
+        Destination ``.parquet`` or ``.csv`` path for persisting the integrated
+        L2 DataFrame.
+
+    Returns
+    -------
+    polars.DataFrame
+        Canonically ordered hourly integrated aerosol optical L2 DataFrame.
+    """
     if psap_df is None and nephe_df is None:
         raise ValueError("At least one of psap_df or nephe_df must be provided")
 
@@ -80,6 +140,10 @@ def build_integrated_hourly_dataset(
         left = _normalize_timestamp(psap_df)
         target_ts_dtype = left.schema["timestamp"]
         right = _normalize_timestamp(nephe_df, target_ts_dtype)
+        # Preserve raw Aurora RH untouched by optical sanity masks.
+        rh_src = next((c for c in ("aurora_rh", "RH_mean", "RH") if c in right.columns), None)
+        if rh_src is not None:
+            right = right.with_columns(pl.col(rh_src).cast(pl.Float64).fill_nan(None).alias("aurora_rh"))
         overlap = [c for c in right.columns if c != "timestamp" and c in left.columns]
         if overlap:
             right = right.drop(overlap)
@@ -89,6 +153,9 @@ def build_integrated_hourly_dataset(
     else:
         assert nephe_df is not None
         df = _normalize_timestamp(nephe_df).sort("timestamp")
+        rh_src = next((c for c in ("aurora_rh", "RH_mean", "RH") if c in df.columns), None)
+        if rh_src is not None:
+            df = df.with_columns(pl.col(rh_src).cast(pl.Float64).fill_nan(None).alias("aurora_rh"))
 
     if "flow_lpm_q_corrected" not in df.columns:
         flow_fallback = [pl.col(c).cast(pl.Float64) for c in ("q_corrected", "flow_lpm") if c in df.columns]
@@ -98,41 +165,13 @@ def build_integrated_hourly_dataset(
     df = interpolate_scattering_to_psap(df, clamp_sae=clamp_sae, default_sae=default_sae)
     df = apply_bond1999_correction(df, config=abs_cfg)
     df = apply_virkkula2010_correction(df, config=abs_cfg)
+    df = compute_angstrom_exponents(df)
 
     meteo_aligned = _normalize_timestamp(meteo_df, df.schema["timestamp"]) if meteo_df is not None else None
     df = process_l1_5_to_l2(df, meteo_df=meteo_aligned, config=scr_cfg)
 
-    ordered_cols: list[str] = [
-        "timestamp",
-        "spot_id",
-        "flow_lpm_q_corrected",
-        *[f"tr_recomputed_{b}" for b in BANDS],
-        *[f"sigma_0_{b}_q_corrected" for b in BANDS],
-        *[f"sigma_0_q_corrected_{b}" for b in BANDS],
-        *[f"sigma_0_{b}" for b in BANDS],
-        *[f"sigma_b1999_nsc_{b}" for b in BANDS],
-        *[f"sigma_b1999_{b}" for b in BANDS],
-        *[f"sigma_v2010_{b}" for b in BANDS],
-        "sca_450", "sca_525", "sca_635",
-        "bsc_450", "bsc_525", "bsc_635",
-        "sca_467", "sca_530", "sca_660",
-        *[f"ssa_b1999_{b}" for b in BANDS],
-        *[f"ssa_v2010_{b}" for b in BANDS],
-        "ws", "wd", "temp", "pressure",
-        "flag_has_psap", "flag_has_nephe", "flag_has_meteo",
-        "flag_low_flow", "flag_tr_low", "flag_spike_10m",
-        "flag_wd_contam_1m", "flag_wd_contam_1h", "flag_wd_contam",
-        "flag_ws_low", "flag_wind_contam",
-        "flag_psap_blacklist", "flag_nephe_blacklist",
-        "flag_rapid_transient", "flag_bsc_gt_sca", "flag_rayleigh_leak",
-        "flag_clean_psap", "flag_clean_nephe", "flag_clean_joint",
-        "qc_flags_hex",
-    ]
-    if scr_cfg.include_transient_diagnostics:
-        ordered_cols.extend(TRANSIENT_DIAGNOSTIC_COLS)
-
-    final_cols = [c for c in ordered_cols if c in df.columns]
-    result = df.select(final_cols)
+    has_nephe_ctx = _has_nephe_context(df, scr_cfg)
+    result = _select_canonical_l2_columns(df, scr_cfg, has_nephe_ctx=has_nephe_ctx)
     _save(result, output_path)
     return result
 
@@ -146,7 +185,39 @@ def run_psap_workflow(raw_input, meteo_df: pl.DataFrame | None = None,
                       file_format: str = "parquet",
                       resolution: str = "1h",
                       spot_area_mm2: float | None = None) -> WorkflowResult:
-    """Process raw telemetry to L2, optionally exporting every stage."""
+    """Execute standalone PSAP L0-to-L2 processing end-to-end.
+
+    Chains :func:`process_raw_to_l1`, :func:`process_l1_to_l1_5`, and
+    :func:`process_l1_5_to_l2`, optionally saving each stage to ``output_dir``.
+
+    Parameters
+    ----------
+    raw_input : str, pathlib.Path, IO[str], or IO[bytes]
+        Single PSAP raw file, directory tree, or readable file-like object.
+    meteo_df : polars.DataFrame or None, optional
+        Optional meteorology DataFrame for wind-contamination screening.
+    absorption_config : AbsorptionConfig or None, optional
+        Spot area and loading-correction parameters.
+    flow_config : FlowCalibrationConfig or None, optional
+        Flow calibration configuration; defaults to disabled when ``None``.
+    screening_config : ScreeningConfig or None, optional
+        QA/QC screening thresholds and blacklist configuration.
+    output_dir : str, pathlib.Path, or None, optional
+        Directory for exporting stage files when ``save_intermediates=True``.
+    save_intermediates : bool, optional
+        Persist ``l1``, ``l1_5``, and ``l2`` tables to disk.
+    file_format : {'parquet', 'csv'}, optional
+        Output format used when exporting stage artifacts.
+    resolution : {'1h', '1m'}, optional
+        Temporal averaging interval for absorption inversion (default ``'1h'``).
+    spot_area_mm2 : float or None, optional
+        Spot area override in mm^2 when ``absorption_config`` is ``None``.
+
+    Returns
+    -------
+    WorkflowResult
+        Dataclass containing ``l1``, ``l1_5``, ``l2``, and ``spot_summary``.
+    """
     if file_format not in {"parquet", "csv"}:
         raise ValueError("file_format must be 'parquet' or 'csv'")
     out = Path(output_dir) if output_dir is not None else None

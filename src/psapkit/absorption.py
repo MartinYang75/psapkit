@@ -1,4 +1,12 @@
-"""PSAP spot tracking, counter-based transmittance and absorption inversion."""
+"""PSAP spot tracking, counter-based transmittance, and absorption inversion.
+
+Implements filter-spot segmentation, modulo-2^40 photon counter unwrapping,
+phase-locked filter transmittance (``tr_recomputed_*``), Beer-Lambert light
+absorption coefficients (``sigma_0_*`` in Mm^-1) at 1-hour or 1-minute
+resolution, scattering wavelength interpolation, Bond et al. (1999) and
+Virkkula (2010) filter-loading/scattering corrections, single-scattering
+albedo (SSA), and scattering/absorption Angstrom exponents (SAE/AAE).
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -28,6 +36,41 @@ VIRKKULA2010_PARAMS: dict[str, dict[str, float]] = {
 
 @dataclass(frozen=True)
 class AbsorptionConfig:
+    """Configuration for PSAP absorption inversion and scattering corrections.
+
+    Attributes
+    ----------
+    spot_area_mm2 : float, optional
+        Effective filter spot area in mm^2 (default 17.81 mm^2 for standard
+        4.76 mm punch; 18.9 mm^2 for Dome C).
+    min_spot_separation_hours : float, optional
+        Minimum elapsed time (hours) required between consecutive filter spot
+        change detections.
+    spot_jump_threshold : float, optional
+        Minimum upward step jump in firmware green transmittance triggering a
+        new filter spot (dimensionless).
+    loading_correction : {'bond1999', 'virkkula2010', 'none'}, optional
+        Filter-loading and cross-sensitivity correction scheme applied during
+        L1-to-L1.5 processing.
+    bond_k1 : float, optional
+        Bond et al. (1999) / Ogren (2010) transmittance slope parameter.
+    bond_k2 : float, optional
+        Bond et al. (1999) / Ogren (2010) transmittance intercept parameter.
+    virkkula_k : dict or None, optional
+        Legacy optional mapping of per-band linear correction factors.
+    min_flow_lpm : float, optional
+        Minimum valid PSAP sample flow rate (L/min).
+    bond_s : float, optional
+        Bond et al. (1999) apparent-absorption scattering fraction (dimensionless).
+    virkkula_params : dict or None, optional
+        Optional override mapping for Virkkula (2010) 5-parameter table
+        (``k0``, ``k1``, ``h0``, ``h1``, ``s`` per band).
+    v2010_max_iter : int, optional
+        Maximum fixed-point iterations for Virkkula (2010) SSA convergence.
+    v2010_tol : float, optional
+        Convergence tolerance on iterative ``sigma_v2010_*`` updates (Mm^-1).
+    """
+
     spot_area_mm2: float = 17.81
     min_spot_separation_hours: float = 3.0
     spot_jump_threshold: float = 0.03
@@ -43,7 +86,16 @@ class AbsorptionConfig:
 
     @classmethod
     def dome_c_default(cls) -> "AbsorptionConfig":
-        """Return the Dome C preset with empirical effective spot area 18.9 mm^2."""
+        """Return the Dome C PSAP preset with 18.9 mm^2 effective spot area.
+
+        Uses the Dome C empirical spot area (4.9 mm diameter; Virkkula et al.,
+        2022) and Bond et al. (1999) defaults.
+
+        Returns
+        -------
+        AbsorptionConfig
+            Dome C preset instance.
+        """
         return cls(spot_area_mm2=18.9)
 
 
@@ -93,6 +145,7 @@ def _add_spot_tracking(df: pl.DataFrame, cfg: AbsorptionConfig) -> pl.DataFrame:
 
 
 def _counter_expr(column: str) -> pl.Expr:
+    # Wrap-around arithmetic handles 40-bit unsigned integrator rollovers.
     delta = pl.col(column).cast(pl.Int64).diff()
     return ((delta % MOD_40BIT) + MOD_40BIT) % MOD_40BIT
 
@@ -104,6 +157,7 @@ def _prepare_counter_data(df: pl.DataFrame, cfg: AbsorptionConfig) -> pl.DataFra
     for band in BANDS:
         delta_sample = _counter_expr(f"{band}_ad_sample")
         delta_ref = _counter_expr(f"{band}_ad_ref")
+        # Require continuous 1-min steps (< HALF_40BIT rejects reset jumps).
         valid = (
             (pl.col("spot_id") == pl.col("spot_id").shift(1))
             & (~pl.col("_is_spot_transition"))
@@ -124,6 +178,7 @@ def _prepare_counter_data(df: pl.DataFrame, cfg: AbsorptionConfig) -> pl.DataFra
 def _recompute_transmittance(df: pl.DataFrame) -> pl.DataFrame:
     r0s = []
     for band in BANDS:
+        # Phase-lock baseline r0 to firmware Tr across stable low-loading min.
         normalized = pl.col(f"_ratio_{band}") / pl.col(f"tr_{band}")
         stable = (
             pl.col(f"_ratio_{band}").is_not_null()
@@ -149,6 +204,7 @@ def _recompute_transmittance(df: pl.DataFrame) -> pl.DataFrame:
 
 
 def _add_sigma_1m(df: pl.DataFrame, spot_area_m2: float, cfg: AbsorptionConfig) -> pl.DataFrame:
+    # Convert flow (L/min) and dt (s) to sampled air volume in m^3.
     volume = pl.col("flow_lpm").cast(pl.Float64) * (1e-3 / 60.) * pl.col("step_dt_seconds")
     valid_base = (
         (pl.col("spot_id") == pl.col("spot_id").shift(1))
@@ -160,6 +216,7 @@ def _add_sigma_1m(df: pl.DataFrame, spot_area_m2: float, cfg: AbsorptionConfig) 
     for band in BANDS:
         curr, prev = pl.col(f"tr_recomputed_{band}"), pl.col(f"tr_recomputed_{band}").shift(1)
         valid = valid_base & curr.is_not_null() & prev.is_not_null() & (curr > .10) & (prev > .10)
+        # Beer-Lambert attenuation scaled by 1e6 gives sigma_0 in Mm^-1.
         exprs.append(pl.when(valid).then(spot_area_m2 / volume * (prev.log() - curr.log()) * 1e6).otherwise(None).alias(f"sigma_0_{band}"))
     return df.with_columns(exprs)
 
@@ -250,7 +307,7 @@ def _resolve_tr_col(df: pl.DataFrame, band: str) -> str | None:
 
 def _resolve_sca_col(df: pl.DataFrame, band: str) -> str | None:
     wl = BAND_WAVELENGTHS_NM[band]
-    for col in (f"sca_{wl}", f"sca_{band}"):
+    for col in (f"sca_{wl}_interp", f"sca_{wl}", f"sca_{band}"):
         if col in df.columns:
             return col
     return None
@@ -275,10 +332,29 @@ def interpolate_scattering_to_psap(
     clamp_sae: tuple[float, float] = (0.0, 2.0),
     default_sae: float = 1.3,
 ) -> pl.DataFrame:
-    """Interpolate Aurora 3000 L2 scattering (450/525/635 nm) to PSAP bands (467/530/660 nm).
+    """Interpolate Aurora 3000 L2 scattering to PSAP center wavelengths.
 
-    Preserves all original Aurora scattering/backscatter columns (`sca_450/525/635`,
-    `bsc_450/525/635`) alongside the interpolated `sca_467`, `sca_530`, `sca_660` columns.
+    Maps nephelometer scattering coefficients (450, 525, 635 nm in Mm^-1) onto
+    PSAP nominal wavelengths (467, 530, 660 nm) via Angstrom power-law scaling
+    ``sca_dst = sca_src * (dst_wl / src_wl) ** (-SAE)`` while preserving native
+    ``sca_*`` and ``bsc_*`` columns.
+
+    Parameters
+    ----------
+    df : polars.DataFrame
+        DataFrame containing Aurora ``sca_450/525/635`` or ``SCA*_L2``
+        scattering coefficients (Mm^-1).
+    clamp_sae : tuple of (float, float), optional
+        Lower and upper bounds ``(min_sae, max_sae)`` applied to the effective
+        Scattering Angstrom Exponent (dimensionless).
+    default_sae : float, optional
+        Fallback Angstrom exponent when multi-wavelength SAE pairs are missing.
+
+    Returns
+    -------
+    polars.DataFrame
+        DataFrame augmented with normalized ``sca_*``/``bsc_*`` and
+        ``sca_467_interp``, ``sca_530_interp``, ``sca_660_interp`` (Mm^-1).
     """
     out = df
     normalize_exprs: list[pl.Expr] = []
@@ -315,13 +391,34 @@ def interpolate_scattering_to_psap(
             pl.when(sca_src.is_finite())
             .then(sca_src * (pl.lit(ratio, dtype=pl.Float64).pow(-sae_eff)))
             .otherwise(None)
-            .alias(f"sca_{dst_wl}")
+            .alias(f"sca_{dst_wl}_interp")
         )
     return out.with_columns(interp_exprs) if interp_exprs else out
 
 
 def apply_bond1999_correction(df: pl.DataFrame, config: AbsorptionConfig | None = None) -> pl.DataFrame:
-    """Apply Bond et al. (1999) + Ogren (2010) loading and scattering subtraction."""
+    """Apply Bond et al. (1999) and Ogren (2010) loading and scattering corrections.
+
+    Computes loading-corrected but scattering-uncorrected absorption
+    ``sigma_b1999_nsc_* = sigma_0_* / (k1 * Tr + k2)`` (Mm^-1). When matched
+    scattering columns are present, subtracts apparent scattering cross-talk
+    ``sigma_b1999_* = sigma_b1999_nsc_* - s * sca_*_interp`` and derives
+    single-scattering albedo ``ssa_b1999_*``.
+
+    Parameters
+    ----------
+    df : polars.DataFrame
+        DataFrame with raw/flow-calibrated PSAP ``sigma_0_*`` (Mm^-1),
+        transmittance ``tr_*``, and optional interpolated scattering.
+    config : AbsorptionConfig or None, optional
+        Parameters supplying ``bond_k1``, ``bond_k2``, and ``bond_s``.
+
+    Returns
+    -------
+    polars.DataFrame
+        DataFrame augmented with ``sigma_b1999_nsc_*`` and, where scattering is
+        available, ``sigma_b1999_*`` (Mm^-1) and ``ssa_b1999_*`` (dimensionless).
+    """
     cfg = config or AbsorptionConfig()
     if df.is_empty():
         empty_exprs: list[pl.Expr] = []
@@ -375,7 +472,27 @@ def apply_bond1999_correction(df: pl.DataFrame, config: AbsorptionConfig | None 
 
 
 def apply_virkkula2010_correction(df: pl.DataFrame, config: AbsorptionConfig | None = None) -> pl.DataFrame:
-    """Apply Virkkula (2010, Table 1) 5-parameter iterative loading and scattering correction."""
+    """Apply Virkkula (2010, Table 1) iterative loading and scattering correction.
+
+    Solves the coupled nonlinear equation relating true absorption ``sigma_ap``
+    (Mm^-1), raw attenuation ``sigma_0`` (Mm^-1), transmittance ``Tr``, and
+    single-scattering albedo ``omega_0 = sca / (sca + sigma_ap)`` via fixed-point
+    iteration for each PSAP wavelength (467, 530, 660 nm).
+
+    Parameters
+    ----------
+    df : polars.DataFrame
+        DataFrame with ``sigma_0_*`` (Mm^-1), ``tr_*``, and matched scattering
+        coefficients ``sca_*_interp`` or ``sca_*`` (Mm^-1).
+    config : AbsorptionConfig or None, optional
+        Supplies ``virkkula_params``, ``v2010_max_iter``, and ``v2010_tol``.
+
+    Returns
+    -------
+    polars.DataFrame
+        DataFrame augmented with ``sigma_v2010_*`` (Mm^-1) and ``ssa_v2010_*``
+        (dimensionless).
+    """
     cfg = config or AbsorptionConfig()
     params_map = cfg.virkkula_params or VIRKKULA2010_PARAMS
     max_iter = max(int(cfg.v2010_max_iter), 1)
@@ -430,6 +547,7 @@ def apply_virkkula2010_correction(df: pl.DataFrame, config: AbsorptionConfig | N
             w0 = np.where((sca_v > 0.0) & (denom0 > 0.0), np.clip(sca_v / denom0, 0.0, 1.0), 0.95)
             sigma_cur = sigma_init.copy()
 
+            # Fixed-point iteration until delta(sigma_ap) converges below tol.
             p = params_map[band]
             k0, k1, h0, h1, s_val = p["k0"], p["k1"], p["h0"], p["h1"], p["s"]
             for _ in range(max_iter):
@@ -452,6 +570,100 @@ def apply_virkkula2010_correction(df: pl.DataFrame, config: AbsorptionConfig | N
     return df.with_columns(new_series) if new_series else df
 
 
+def _angstrom_expr(
+    col_a: str,
+    wl_a: float,
+    col_b: str,
+    wl_b: float,
+    *,
+    min_val: float,
+    closed_min: bool,
+) -> pl.Expr:
+    va = pl.col(col_a).cast(pl.Float64)
+    vb = pl.col(col_b).cast(pl.Float64)
+    if closed_min:
+        cond = va.is_finite() & vb.is_finite() & (va >= min_val) & (vb >= min_val)
+    else:
+        cond = va.is_finite() & vb.is_finite() & (va > min_val) & (vb > min_val)
+    ln_wl_ratio = math.log(float(wl_a) / float(wl_b))
+    return (
+        pl.when(cond)
+        .then(-(va / vb).log() / ln_wl_ratio)
+        .otherwise(None)
+        .cast(pl.Float64)
+    )
+
+
+def compute_angstrom_exponents(
+    df: pl.DataFrame,
+    *,
+    min_sca_for_sae: float = 1.0,
+) -> pl.DataFrame:
+    """Compute Scattering (SAE) and Absorption (AAE) Angstrom exponents.
+
+    Evaluates ``-ln(x_1 / x_2) / ln(lambda_1 / lambda_2)`` across Aurora
+    scattering pairs (450/525, 450/635, 525/635 nm where both bands meet
+    ``min_sca_for_sae``) and PSAP 467/660 nm pairs for Bond et al. (1999) and
+    Virkkula (2010) absorption products (where both bands are strictly positive).
+
+    Parameters
+    ----------
+    df : polars.DataFrame
+        DataFrame containing Aurora ``sca_*`` and/or PSAP ``sigma_*`` (Mm^-1)
+        columns.
+    min_sca_for_sae : float, optional
+        Minimum scattering coefficient threshold (Mm^-1, inclusive) required on
+        both wavelengths before computing SAE (default 1.0 Mm^-1).
+
+    Returns
+    -------
+    polars.DataFrame
+        DataFrame augmented with available ``sae_*`` and ``aae_*`` columns
+        (dimensionless).
+    """
+    sae_specs = (
+        (450, 525, "sae_450_525"),
+        (450, 635, "sae_450_635"),
+        (525, 635, "sae_525_635"),
+    )
+    aae_specs = (
+        ("sigma_b1999_nsc_blue", "sigma_b1999_nsc_red", "aae_b1999_nsc_467_660"),
+        ("sigma_b1999_blue", "sigma_b1999_red", "aae_b1999_467_660"),
+        ("sigma_v2010_blue", "sigma_v2010_red", "aae_v2010_467_660"),
+    )
+    wl_blue = float(BAND_WAVELENGTHS_NM["blue"])
+    wl_red = float(BAND_WAVELENGTHS_NM["red"])
+
+    exprs: list[pl.Expr] = []
+    if df.is_empty():
+        for w1, w2, out_col in sae_specs:
+            if f"sca_{w1}" in df.columns and f"sca_{w2}" in df.columns:
+                exprs.append(pl.lit(None, dtype=pl.Float64).alias(out_col))
+        for cb, cr, out_col in aae_specs:
+            if cb in df.columns and cr in df.columns:
+                exprs.append(pl.lit(None, dtype=pl.Float64).alias(out_col))
+        return df.with_columns(exprs) if exprs else df
+
+    for w1, w2, out_col in sae_specs:
+        c1, c2 = f"sca_{w1}", f"sca_{w2}"
+        if c1 in df.columns and c2 in df.columns:
+            exprs.append(
+                _angstrom_expr(
+                    c1, float(w1), c2, float(w2),
+                    min_val=float(min_sca_for_sae), closed_min=True,
+                ).alias(out_col)
+            )
+    for cb, cr, out_col in aae_specs:
+        if cb in df.columns and cr in df.columns:
+            exprs.append(
+                _angstrom_expr(
+                    cb, wl_blue, cr, wl_red,
+                    min_val=0.0, closed_min=False,
+                ).alias(out_col)
+            )
+    return df.with_columns(exprs) if exprs else df
+
+
 def _apply_loading_correction(df: pl.DataFrame, cfg: AbsorptionConfig) -> pl.DataFrame:
     if cfg.loading_correction == "none" or df.is_empty():
         return df
@@ -465,7 +677,32 @@ def _apply_loading_correction(df: pl.DataFrame, cfg: AbsorptionConfig) -> pl.Dat
 def compute_psap_absorption(df: pl.DataFrame, spot_area_mm2: float = 17.81,
                             resolution: Literal["1m", "1h"] = "1h",
                             config: AbsorptionConfig | None = None) -> pl.DataFrame:
-    """Compute counter-derived Tr and Beer-Lambert absorption at 1h (default) or 1m."""
+    """Compute counter-derived transmittance and Beer-Lambert absorption.
+
+    Integrates valid modulo-2^40 photon counter deltas into clock-hour bins
+    (``resolution="1h"``; Virkkula et al., 2022) or 1-minute steps
+    (``resolution="1m"``), derives phase-locked ``tr_recomputed_*``, calculates
+    ``sigma_0_*`` (Mm^-1), flags short 10-minute spikes (``spike_10m``), and
+    applies the configured filter-loading correction.
+
+    Parameters
+    ----------
+    df : polars.DataFrame
+        1-minute PSAP L1 DataFrame containing ``timestamp``, ``flow_lpm``
+        (L/min), firmware ``tr_*``, and ``*_ad_sample``/``*_ad_ref`` counters.
+    spot_area_mm2 : float, optional
+        Filter spot area in mm^2 when ``config`` is not supplied.
+    resolution : {'1m', '1h'}, optional
+        Output temporal aggregation interval (default ``'1h'``).
+    config : AbsorptionConfig or None, optional
+        Optical spot, counter QC, and loading-correction configuration.
+
+    Returns
+    -------
+    polars.DataFrame
+        Optical L1.5 DataFrame with ``spot_id``, ``tr_recomputed_*``,
+        ``sigma_0_*`` (Mm^-1), ``spike_10m``, and loading-corrected columns.
+    """
     if resolution not in {"1m", "1h"}:
         raise ValueError("resolution must be '1m' or '1h'")
     if df.is_empty():
@@ -495,7 +732,33 @@ def process_l1_to_l1_5(df_l1: pl.DataFrame, absorption_config: AbsorptionConfig 
                        flow_config=None, output_path=None,
                        resolution: Literal["1m", "1h"] = "1h",
                        spot_area_mm2: float | None = None) -> pl.DataFrame:
-    """Create optical L1.5 and optional flow-corrected fields."""
+    """Transform L1 minute PSAP telemetry into calibrated optical L1.5 data.
+
+    Runs :func:`compute_psap_absorption` without loading correction first,
+    applies flow calibration (if provided) to obtain ``sigma_0_*_q_corrected``
+    (Mm^-1), then applies Bond et al. (1999) or Virkkula (2010) loading
+    correction to produce ``sigma_b1999_nsc_*`` before optional export.
+
+    Parameters
+    ----------
+    df_l1 : polars.DataFrame
+        1-minute PSAP L1 telemetry DataFrame.
+    absorption_config : AbsorptionConfig or None, optional
+        Absorption and spot area configuration.
+    flow_config : FlowCalibrationConfig or None, optional
+        Optional flow calibration preset or segment definition.
+    output_path : str, pathlib.Path, or None, optional
+        Destination ``.parquet`` or ``.csv`` file path.
+    resolution : {'1m', '1h'}, optional
+        Output time step (default ``'1h'``).
+    spot_area_mm2 : float or None, optional
+        Filter spot area override (mm^2) when ``absorption_config`` is ``None``.
+
+    Returns
+    -------
+    polars.DataFrame
+        Calibrated PSAP L1.5 DataFrame at the specified resolution.
+    """
     cfg = absorption_config or (
         AbsorptionConfig(spot_area_mm2=spot_area_mm2) if spot_area_mm2 is not None else AbsorptionConfig()
     )

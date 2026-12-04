@@ -1,4 +1,9 @@
-"""Pure-Python decoder for three-band PSAP hexadecimal telemetry."""
+"""Pure-Python decoder for three-wavelength PSAP hexadecimal telemetry.
+
+Parses comma-separated PSAP logger packets into cycle seconds, hardware
+initialization metadata, 40-bit sample/reference A/D photon counts across
+blue (467 nm), green (530 nm), and red (660 nm) channels, and dark currents.
+"""
 from __future__ import annotations
 
 
@@ -11,10 +16,23 @@ def _payload(line: str) -> str:
 
 
 def decode_psap_hex(hex_str: str) -> dict[str, int | str | None]:
-    """Decode one comma-separated PSAP packet (or a complete raw line).
+    """Decode one comma-separated PSAP packet or complete raw telemetry line.
 
-    The first field is a decimal cycle-second; subsequent numeric fields are hex.
-    INIT, LED and DARK packet layouts follow the common 40-bit PSAP logger format.
+    The first field is a decimal cycle second (0-59); subsequent numeric fields
+    are unsigned hexadecimal integers from the 40-bit PSAP logger firmware.
+
+    Parameters
+    ----------
+    hex_str : str
+        Either a quoted/unquoted packet payload or a complete raw log line
+        containing the comma-separated packet inside double quotes.
+
+    Returns
+    -------
+    dict of {str: int, str, or None}
+        Decoded record containing ``cycle_second``, ``row_type`` (``INIT``,
+        ``BLUE``, ``GREEN``, ``RED``, or ``DARK``), and corresponding hexadecimal
+        counter fields (dimensionless counts, seconds, or raw currents).
     """
     fields = [part.strip() for part in _payload(hex_str).split(",")]
     if len(fields) < 2:
@@ -34,6 +52,7 @@ def decode_psap_hex(hex_str: str) -> dict[str, int | str | None]:
         return value
 
     result: dict[str, int | str | None] = {"cycle_second": second}
+    # Cycle second modulo 4 multiplexes INIT (0), RGB LEDs (1-3), and DARK (4).
     if second == 0:
         if len(fields) < 4:
             raise ValueError("INIT packet requires at least 4 fields")
@@ -56,6 +75,8 @@ def decode_psap_hex(hex_str: str) -> dict[str, int | str | None]:
     return result
 
 
+# Hardware register limits: 40-bit A/D integrators (0xFFFFFFFFFF),
+# 32-bit measurement/clock/volume counters, and 16-bit overflow counters.
 _BOUNDS = {
     "volume_sum": (0, 0xFFFFFFFF), "seconds_since_E": (0, 0xFFFFFFFF),
     "blue_ad_sample": (0, 0xFFFFFFFFFF), "blue_ad_ref": (0, 0xFFFFFFFFFF),
@@ -69,7 +90,19 @@ _BOUNDS = {
 
 
 def validate_decoded(record: dict) -> list[str]:
-    """Return human-readable range/type violations for a decoded packet."""
+    """Check hardware bit-width and cycle-second bounds on a decoded packet.
+
+    Parameters
+    ----------
+    record : dict
+        Decoded packet mapping returned by :func:`decode_psap_hex`.
+
+    Returns
+    -------
+    list of str
+        Human-readable descriptions of out-of-range or invalid fields; empty
+        when all present counters satisfy hardware register limits.
+    """
     violations = []
     second = record.get("cycle_second")
     if not isinstance(second, int) or not 0 <= second <= 59:

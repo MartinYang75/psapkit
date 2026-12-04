@@ -1,4 +1,9 @@
-"""Raw PSAP ingestion and one-minute cycle assembly."""
+"""Raw PSAP telemetry ingestion and one-minute packet cycle assembly.
+
+Handles legacy format differences across 2008-2013 ``.raw`` logs, drifted
+2014-2016 ``.ra5`` burst logs, and continuous 2016+ telemetry archives,
+emitting deduplicated 1-minute Polars L1 DataFrames.
+"""
 from __future__ import annotations
 
 import re
@@ -61,14 +66,14 @@ def _parse_rows(text: str) -> list[dict]:
 def _assemble(rows: list[dict], drifted: bool = False) -> pl.DataFrame:
     groups: list[list[dict]] = []
     if drifted:
-        # 2014-era .ra5: logger-side timestamp gaps delimit asynchronous blocks.
+        # Legacy 2014-2020 (.ra5 / async blocks): gap > 7 s starts next cycle.
         for row in rows:
             if not groups or (row["timestamp"] - groups[-1][-1]["timestamp"]).total_seconds() > 7:
                 groups.append([row])
             else:
                 groups[-1].append(row)
     else:
-        # Standard 2008-2013 and continuous-era records retain the 00..04 anchor.
+        # Standard 2008-2013 and 2021-2026 records align on 00..04 cycle anchors.
         index = 0
         while index + 4 < len(rows):
             window = rows[index:index + 5]
@@ -107,6 +112,7 @@ def _assemble(rows: list[dict], drifted: bool = False) -> pl.DataFrame:
             "dark_realtime_sample_current", "dark_realtime_ref_current",
         )
         max_u64 = (1 << 64) - 1
+        # Mask corrupted hex counters exceeding 64 bits instead of failing cast.
         for rec in records:
             for col in int_cols:
                 val = rec[col]
@@ -127,11 +133,16 @@ def _assemble(rows: list[dict], drifted: bool = False) -> pl.DataFrame:
 
 
 def _detect_era(source_suffix: str, rows: list[dict]) -> str:
-    """Detect logger layout from extension and initial packet-cycle anchors."""
+    """Detect logger layout from file extension and initial cycle anchors.
+
+    Distinguishes 2008-2013 ``.raw`` (``ERA_08to13``), drifted 2014-era
+    ``.ra5`` (``ERA_14to16``), and dense continuous archives (``ERA_16on``).
+    """
     if source_suffix == ".ra5":
         return "ERA_14to16"
     if not rows:
         return "ERA_08to13"
+    # Probe first ~70 lines for synchronized 00..04 packet cycle anchors.
     for index in range(min(len(rows) - 4, 70)):
         if rows[index]["decoded"]["cycle_second"] == 0 and rows[index + 4]["decoded"]["cycle_second"] == 4:
             return "ERA_16on" if len(rows) > 20_000 else "ERA_08to13"
@@ -139,7 +150,22 @@ def _detect_era(source_suffix: str, rows: list[dict]) -> str:
 
 
 def parse_raw_file(source: str | Path | IO[str] | IO[bytes]) -> pl.DataFrame:
-    """Parse one ``.raw``/``.ra5`` file or readable stream into minute L1 rows."""
+    """Parse a single ``.raw`` or ``.ra5`` telemetry file or readable stream.
+
+    Assembles 4-5 sub-minute hex packets per integration cycle into 1-minute
+    observations containing firmware absorption/transmittance, flow rate
+    (L/min), and 40-bit integrated photon counter registers.
+
+    Parameters
+    ----------
+    source : str, pathlib.Path, IO[str], or IO[bytes]
+        Path to a raw PSAP log file or an open text/binary stream.
+
+    Returns
+    -------
+    polars.DataFrame
+        Sorted, timestamp-deduplicated L1 minute DataFrame.
+    """
     text, suffix = _read_text(source)
     rows = _parse_rows(text)
     era = _detect_era(suffix, rows)
@@ -163,7 +189,22 @@ def _save(frame: pl.DataFrame, output_path: str | Path | None) -> None:
 
 
 def process_raw_to_l1(raw_input: str | Path | IO[str] | IO[bytes], output_path: str | Path | None = None) -> pl.DataFrame:
-    """Read a single file, folder, or file object and optionally save L1."""
+    """Ingest a single PSAP file, directory tree, or stream into L1 format.
+
+    Parameters
+    ----------
+    raw_input : str, pathlib.Path, IO[str], or IO[bytes]
+        Input ``.raw``/``.ra5`` file path, directory searched recursively for
+        telemetry files, or readable stream.
+    output_path : str, pathlib.Path, or None, optional
+        Destination ``.parquet`` or ``.csv`` path for persisting the L1 table.
+
+    Returns
+    -------
+    polars.DataFrame
+        Sorted, deduplicated 1-minute L1 DataFrame with ``Float64`` optical and
+        ``UInt64`` counter columns.
+    """
     if isinstance(raw_input, (str, Path)) and Path(raw_input).is_dir():
         paths = sorted(p for p in Path(raw_input).rglob("*") if p.is_file() and p.suffix.lower() in {".raw", ".ra5"})
         frames = [parse_raw_file(path) for path in paths]

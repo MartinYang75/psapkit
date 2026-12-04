@@ -1,4 +1,10 @@
-"""Aurora 3000 nephelometer zero/span QC, L1 baseline subtraction, and workflow orchestration."""
+"""Aurora 3000 nephelometer zero/span calibration, L1 baseline subtraction, and L2 truncation.
+
+Implements hardware state decoding, time-trimmed Zero Check QC and segmented
+regime baseline subtraction, STP-normalized (273.15 K, 1013.25 hPa) Span Check
+verification (CO2 / FM200) with piecewise epoch gain corrections, hourly/minute
+resampling, and Muller et al. (2011) ``no_cut`` truncation correction.
+"""
 from __future__ import annotations
 
 from collections import Counter
@@ -74,7 +80,90 @@ SPAN_GAS_TARGETS_STP: dict[str, dict[str, float]] = {
 
 @dataclass
 class NepheConfig:
-    """Configuration for Aurora 3000 Zero/Span QC, L1 baseline subtraction, and L2 truncation."""
+    """Configuration for Aurora 3000 L0-to-L2 processing and QA/QC checks.
+
+    Attributes
+    ----------
+    purge_sec : float, optional
+        Leading purge duration trimmed from each Zero Check episode (s).
+    tail_trim_sec : float, optional
+        Trailing tail duration trimmed from each Zero Check episode (s).
+    event_gap_sec : float, optional
+        Gap threshold separating distinct Zero or Span Check episodes (s).
+    min_trimmed_duration_sec : float, optional
+        Minimum valid trimmed duration required for Zero Checks (s).
+    min_samples : int, optional
+        Minimum sample count required in a valid Zero Check.
+    max_zero_std : float, optional
+        Maximum allowed Zero Check noise standard deviation (Mm^-1).
+    max_zero_iqr : float, optional
+        Maximum allowed Zero Check interquartile range (Mm^-1).
+    max_abs_baseline : float, optional
+        Maximum absolute zero offset allowed before failure (Mm^-1).
+    max_regime_gap_hours : float, optional
+        Telemetry outage duration triggering an independent regime break (h).
+    max_extrap_hours : float, optional
+        Maximum edge extrapolation span outside bracketing Zero Checks (h).
+    interp_method : {'linear', 'step'}, optional
+        Within-regime zero-baseline interpolation mode.
+    span_purge_sec, span_tail_trim_sec : float, optional
+        Leading/trailing trim windows for Span Check episodes (s).
+    min_span_trimmed_sec, min_span_samples : float, int, optional
+        Minimum trimmed Span Check duration (s) and sample count.
+    max_span_rel_std, min_span_cal_stability_pct, max_span_raw_std : float, optional
+        Span Check steady-state stability bounds (rel. std, %, and Mm^-1).
+    span_tolerance_warn, span_tolerance_fail : float, optional
+        Relative Span Check error thresholds triggering ``WARN`` or ``FAIL``.
+    span_gas_mode : {'auto', 'CO2', 'FM200'}, optional
+        Span calibration gas selection mode.
+    span_norm_mode : {'STP', 'auto'}, optional
+        Reference gas target basis: STP (273.15 K, 1013.25 hPa) or auto-detect.
+    span_adjacent_zero_max_hours : float, optional
+        Maximum temporal offset pairing a Span Check to a valid Zero Check (h).
+    manual_blacklist : str, pathlib.Path, polars.DataFrame, or None, optional
+        Scoped maintenance blacklist intervals (``all_including_cal`` vs
+        ``ambient_only``).
+    apply_span_gain_correction : bool, optional
+        Whether to apply piecewise epoch span gain factors to L1 output.
+    write_l1_1min : bool, optional
+        Also export 1-minute resampled L1 Parquet alongside 1-hour output.
+    span_fit_method : {'epoch_median', 'piecewise_linear'}, optional
+        Gain estimation method within each calibration epoch.
+    span_gain_fit_max_abs_err : float, optional
+        Maximum relative error allowed for eligible span gain points.
+    span_step_threshold, span_step_threshold_bsc : float, optional
+        Step thresholds on SCA and BSC median shifts triggering epoch splits.
+    span_min_side_samples : int, optional
+        Minimum valid Span Checks required on each side of a step split.
+    span_max_gap_days : float, optional
+        Inter-span gap threshold forcing an epoch boundary (days).
+    force_span_break_on_cal : bool, optional
+        Force calibration epoch boundaries on Span Cal (``major_state=='01'``).
+    span_epoch_breaks : tuple of datetime.datetime or None, optional
+        Optional manual calibration epoch break timestamps overriding auto-fit.
+    truncation_mode : {'no_cut'}, optional
+        Muller et al. (2011) truncation parameterization mode.
+    backscatter_corr : {'muller2011', 'unity'}, optional
+        Backscatter truncation mode (Table 3a factors or unity).
+    sae_clamp : tuple of (float, float), optional
+        Clamp range ``(min_sae, max_sae)`` for effective L2 SAE.
+    min_sca_for_sae : float, optional
+        Minimum scattering coefficient (Mm^-1) for valid pairwise SAE/BSF.
+    sae_fallback_window_hours : int, optional
+        Centered rolling fallback window width (h) for missing SAE pairs.
+    default_sae : float, optional
+        Ultimate fallback SAE when rolling windows lack valid scattering.
+    min_hourly_ambient_samples : int, optional
+        Minimum valid ambient samples required per hourly L2 average.
+    post_l2_min_limit : float, optional
+        Physical lower limit (Mm^-1) below which L2 values are masked to null.
+    bsc_gt_sca_tolerance : float, optional
+        Tolerance (Mm^-1) above ``SCA`` before ``flag_bsc_gt_sca`` masks ``BSC``.
+    rh_flag_threshold : float, optional
+        Sample relative humidity cutoff (%) raising ``QC_L2_HIGH_RH`` (640).
+    rayleigh_leak_sae_threshold : float, optional
+        Raw SAE threshold flagging suspect Rayleigh/CO2 leak hours.
+    """
 
     # Zero Check & L1 parameters
     purge_sec: float = 180.0
@@ -112,7 +201,10 @@ class NepheConfig:
     span_fit_method: str = "epoch_median"
     span_gain_fit_max_abs_err: float = 0.20
     span_step_threshold: float = 0.04
-    span_max_gap_days: float = 180.0
+    span_step_threshold_bsc: float = 0.08
+    span_min_side_samples: int = 3
+    span_max_gap_days: float = 370.0
+    force_span_break_on_cal: bool = True
     span_epoch_breaks: tuple[dt.datetime, ...] | None = None
 
     # L2 Truncation & Screening parameters (Muller et al. 2011, no_cut Tables 3a & 3b)
@@ -155,6 +247,10 @@ class NepheConfig:
             raise ValueError("sae_fallback_window_hours and min_hourly_ambient_samples must be at least 1")
         if self.bsc_gt_sca_tolerance < 0:
             raise ValueError("bsc_gt_sca_tolerance must be non-negative")
+        if self.span_step_threshold <= 0 or self.span_step_threshold_bsc <= 0:
+            raise ValueError("span_step_threshold and span_step_threshold_bsc must be positive")
+        if self.span_min_side_samples < 1 or self.span_max_gap_days <= 0:
+            raise ValueError("span_min_side_samples must be at least 1 and span_max_gap_days must be positive")
 
 
 def _load_cal_blacklist_intervals(
@@ -220,7 +316,28 @@ AuroraZeroConfig = NepheConfig
 
 @dataclass
 class NepheWorkflowResult:
-    """Container returned by ``process_aurora_l0_to_l1`` and ``run_aurora_workflow``."""
+    """Container returned by :func:`process_aurora_l0_to_l1` and :func:`run_aurora_workflow`.
+
+    Attributes
+    ----------
+    zeros_df : polars.DataFrame
+        Catalog of extracted Zero Check episodes and QC flags.
+    spans_df : polars.DataFrame
+        Catalog of Span Check episodes, detected gas, STP targets, and gains.
+    regime_breaks : list of datetime.datetime
+        Detected calibration/telemetry continuity break timestamps.
+    span_epochs_df : polars.DataFrame or None, optional
+        Channel-wise piecewise span gain epoch fits.
+    l1_1min : polars.DataFrame or None, optional
+        1-minute resampled zero- and span-corrected L1 DataFrame (Mm^-1).
+    l1_1h : polars.DataFrame or None, optional
+        1-hour resampled zero- and span-corrected L1 DataFrame (Mm^-1).
+    l2_1h : polars.DataFrame or None, optional
+        Hourly truncation-corrected L2 DataFrame (``SCA*_L2``, ``BSC*_L2`` in
+        Mm^-1, ``SAE_L2_*``, ``BSF_*``, ``g_*``, ``l2_qc_flag``).
+    audit : dict, optional
+        Summary counts and QC breakdowns across processing stages.
+    """
 
     zeros_df: pl.DataFrame
     spans_df: pl.DataFrame
@@ -644,6 +761,7 @@ def _extract_span_events(
         )
     events = events.with_columns(gas_expr.alias("detected_gas"))
 
+    # Scale STP targets (273.15 K, 1013.25 hPa) by P/1013.25 if unnormalized.
     p_ratio = (
         pl.when(pl.col("P_median").is_not_null() & (pl.col("P_median") > 0))
         .then(pl.col("P_median") / 1013.25)
@@ -726,6 +844,7 @@ def _extract_span_events(
                     & (n_c > 0)
                     & (corr.abs() > 0)
                 )
+                # Steady-state stability metric: 100 * (1 - 2 * SE / |mean|).
                 .then(100.0 * (1.0 - (2.0 * (std_c / n_c.cast(pl.Float64).sqrt())) / corr.abs()))
                 .otherwise(None)
                 .cast(pl.Float64)
@@ -1064,15 +1183,16 @@ def _split_gain_segment_recursive(
     left: int,
     right: int,
     out_breaks_us: list[int],
+    min_side_samples: int = 3,
 ) -> None:
     """Recursively locate sustained step shifts in channel gain using local +/-3 medians."""
     n_seg = right - left
-    if n_seg < 4:
+    if n_seg < 2 * min_side_samples:
         return
 
     best_score = -1.0
     best_idx = -1
-    for i in range(left + 2, right - 1):
+    for i in range(left + min_side_samples, right - min_side_samples + 1):
         before = gains[max(left, i - 3) : i]
         after = gains[i : min(right, i + 3)]
         med_before = float(np.median(before))
@@ -1106,8 +1226,12 @@ def _split_gain_segment_recursive(
         chosen_brk = mid
 
     out_breaks_us.append(chosen_brk)
-    _split_gain_segment_recursive(times_us, gains, cal_us, step_threshold, left, best_idx, out_breaks_us)
-    _split_gain_segment_recursive(times_us, gains, cal_us, step_threshold, best_idx, right, out_breaks_us)
+    _split_gain_segment_recursive(
+        times_us, gains, cal_us, step_threshold, left, best_idx, out_breaks_us, min_side_samples=min_side_samples
+    )
+    _split_gain_segment_recursive(
+        times_us, gains, cal_us, step_threshold, best_idx, right, out_breaks_us, min_side_samples=min_side_samples
+    )
 
 
 def _fit_span_gain_epochs(
@@ -1137,6 +1261,36 @@ def _fit_span_gain_epochs(
 
     max_gap_us = int(round(cfg.span_max_gap_days * 86_400_000_000.0))
 
+    # Forced breaks at end of firmware Span Cal (major_state=='01') episodes updating internal Cal M,
+    # collapsed onto overlapping all_including_cal maintenance windows when present.
+    forced_cal_breaks_us: set[int] = set()
+    if cfg.force_span_break_on_cal and cfg.span_epoch_breaks is None and "major_states_present" in spans_df.columns:
+        cal_bl = _load_cal_blacklist_intervals(cfg.manual_blacklist)
+        cal_bl_rows = cal_bl.to_dicts() if not cal_bl.is_empty() else []
+        cal_01_df = spans_df.filter(
+            pl.col("major_states_present").cast(pl.String).str.contains(r"(?:^|,)01(?:,|$)")
+        )
+        brk_dts: list[dt.datetime] = []
+        for r in cal_01_df.iter_rows(named=True):
+            t_start = r.get("t_raw_start") or r.get("t_mid")
+            t_end = r.get("t_raw_end") or r.get("t_mid")
+            if t_end is None:
+                continue
+            brk_dt = t_end
+            if cal_bl_rows and t_start is not None:
+                matched_ends = [
+                    bl["end_time"]
+                    for bl in cal_bl_rows
+                    if bl["end_time"] >= t_start and bl["start_time"] <= t_end
+                ]
+                if matched_ends:
+                    brk_dt = max(matched_ends)
+            brk_dts.append(brk_dt)
+        if brk_dts:
+            forced_cal_breaks_us = {
+                int(v) for v in _to_epoch_us(pl.Series("b", brk_dts, dtype=pl.Datetime("us")))
+            }
+
     # Global > span_max_gap_days breaks observed across all span attempts (separating no-span eras like 2014-2015)
     all_t = (
         spans_df.select(pl.coalesce([pl.col("t_mid"), pl.col("t_raw_start")]).alias("_t"))
@@ -1147,7 +1301,9 @@ def _fit_span_gain_epochs(
     global_gap_breaks_us: list[int] = []
     for j in range(1, len(all_t_us)):
         if int(all_t_us[j] - all_t_us[j - 1]) > max_gap_us:
-            global_gap_breaks_us.append(int((all_t_us[j - 1] + all_t_us[j]) // 2))
+            has_forced = any(all_t_us[j - 1] < b < all_t_us[j] for b in forced_cal_breaks_us)
+            if not has_forced:
+                global_gap_breaks_us.append(int((all_t_us[j - 1] + all_t_us[j]) // 2))
 
     # Calibration full-cal ("01"/"02") event timestamps to refine step break placement
     cal_rows = spans_df.filter(
@@ -1177,7 +1333,7 @@ def _fit_span_gain_epochs(
                 for k in range(len(cfg.span_epoch_breaks))
             )
         else:
-            breaks_set: set[int] = set(global_gap_breaks_us)
+            breaks_set: set[int] = set(global_gap_breaks_us) | forced_cal_breaks_us
             if not ch_df.is_empty():
                 ch_t_us = _to_epoch_us(ch_df["t_mid"])
                 ch_gains = ch_df[gain_col].to_numpy().astype(np.float64, copy=False)
@@ -1185,7 +1341,7 @@ def _fit_span_gain_epochs(
                 # Also break across > span_max_gap_days between consecutive eligible spans
                 for j in range(1, len(ch_t_us)):
                     if int(ch_t_us[j] - ch_t_us[j - 1]) > max_gap_us:
-                        # Only add if no global gap break already falls in (t_{j-1}, t_j)
+                        # Only add if no gap/forced break already falls in (t_{j-1}, t_j)
                         has_brk = any(ch_t_us[j - 1] < b < ch_t_us[j] for b in breaks_set)
                         if not has_brk:
                             breaks_set.add(int((ch_t_us[j - 1] + ch_t_us[j]) // 2))
@@ -1198,11 +1354,19 @@ def _fit_span_gain_epochs(
                         seg_bounds.append(idx_b)
                 seg_bounds.append(len(ch_t_us))
 
+                step_thresh = float(cfg.span_step_threshold_bsc if col.startswith("BSC") else cfg.span_step_threshold)
                 step_breaks: list[int] = []
                 for s_idx in range(len(seg_bounds) - 1):
                     lo_i, hi_i = seg_bounds[s_idx], seg_bounds[s_idx + 1]
                     _split_gain_segment_recursive(
-                        ch_t_us, ch_gains, cal_us, cfg.span_step_threshold, lo_i, hi_i, step_breaks
+                        ch_t_us,
+                        ch_gains,
+                        cal_us,
+                        step_thresh,
+                        lo_i,
+                        hi_i,
+                        step_breaks,
+                        min_side_samples=cfg.span_min_side_samples,
                     )
                 breaks_set.update(step_breaks)
             ch_breaks_us = sorted(breaks_set)
@@ -1380,12 +1544,32 @@ def process_aurora_l0_to_l1(
     zeros_df: pl.DataFrame | None = None,
     write_l1_parquets: bool = True,
 ) -> NepheWorkflowResult:
-    """Run Aurora 3000 L0->L1 processing: Zero Check QC, Span Check QC, and baseline subtraction.
+    """Run Aurora 3000 L0-to-L1 Zero Check QC, Span Check QC, and calibration.
 
-    When ``write_l1_parquets=False`` (or ``output_dir is None``), extracts ``zeros_df``,
-    ``regime_breaks``, and ``spans_df`` lazily without rewriting the full-resolution L1 Parquet.
-    When ``write_l1_parquets=True`` and ``output_dir`` is supplied, streams the L0 archive
-    row-group by row-group to write full-resolution, 1-minute, and 1-hour L1 Parquet outputs.
+    When ``write_l1_parquets=False`` (or ``output_dir is None``), lazily
+    extracts ``zeros_df``, ``regime_breaks``, ``spans_df``, and ``span_epochs_df``
+    without writing full-resolution L1 Parquets. Otherwise streams the L0
+    archive row-group by row-group to subtract segmented zero baselines and apply
+    piecewise span gain corrections (Mm^-1).
+
+    Parameters
+    ----------
+    l0_parquet_path : str or pathlib.Path
+        Path to the raw/L0 Aurora 3000 Parquet archive.
+    output_dir : str, pathlib.Path, or None, optional
+        Output directory for ``Aurora_L1_zero_corrected.parquet``,
+        ``Aurora_L1_1h.parquet``, and optional ``Aurora_L1_1min.parquet``.
+    config : NepheConfig or None, optional
+        Zero/span QC criteria, regime gap limits, and span-gain parameters.
+    zeros_df : polars.DataFrame or None, optional
+        Optional pre-computed Zero Check catalog bypassing L0 zero extraction.
+    write_l1_parquets : bool, optional
+        Stream and persist L1 Parquet outputs when ``output_dir`` is given.
+
+    Returns
+    -------
+    NepheWorkflowResult
+        Catalogs, calibration epochs, optional L1 DataFrames, and audit metrics.
     """
     cfg = config or NepheConfig()
     l0_path = Path(l0_parquet_path)
@@ -1539,19 +1723,34 @@ def process_aurora_l1_to_l2(
     df_l1_1h: pl.DataFrame,
     config: NepheConfig | None = None,
 ) -> pl.DataFrame:
-    """Apply Müller et al. (2011) no-cut empirical angular truncation & backscatter correction.
+    """Apply Muller et al. (2011) no-cut truncation and backscatter corrections.
 
-    Implements Table 3a & Table 3b (no-cut) parameterizations on hourly L1 Aurora 3000 data:
-      - Direct pairwise uncorrected SAE where coverage >= ``min_hourly_ambient_samples``
-        and both wavelengths >= ``min_sca_for_sae``.
-      - Diagnostics for potential Rayleigh/CO2 leaks (``sae_raw > rayleigh_leak_sae_threshold``),
-        excluded from rolling fallback pools.
-      - Hierarchical SAE fallback: primary pair -> ``fallback_450_525`` (when SCA635 missing) ->
-        centered time-based rolling median (``sae_fallback_window_hours``) -> ``default_sae``,
-        then clamped to ``config.sae_clamp``.
-      - Total scattering truncation ``C_ts = max(1.0, a + b * sae_eff)`` and backscatter factor
-        ``C_bs`` (0.963, 0.971, 0.968), lower physical bound screening (``post_l2_min_limit``),
-        derived L2 ``SAE_L2_*``, ``BSF_*``, Andrews/Marshall asymmetry ``g_*``, and ``l2_qc_flag``.
+    Implements Table 3a and Table 3b (no-cut) parameterizations on hourly L1
+    Aurora 3000 means (Mm^-1):
+
+    - Direct pairwise uncorrected SAE where sample coverage satisfies
+      ``min_hourly_ambient_samples`` and both channels meet ``min_sca_for_sae``.
+    - Rayleigh/CO2 leak flagging (``sae_raw > rayleigh_leak_sae_threshold``),
+      excluding flagged hours from centered rolling SAE fallback pools.
+    - Hierarchical SAE fallback clamped to ``config.sae_clamp`` to evaluate
+      ``C_ts = max(1.0, a + b * sae_eff)`` and constant ``C_bs`` factors.
+    - Lower physical bound masking (``post_l2_min_limit``), shutter-stick
+      ``flag_bsc_gt_sca`` masking, derived ``SAE_L2_*``, ``BSF_*``,
+      asymmetry parameter ``g_*``, and integer ``l2_qc_flag``.
+
+    Parameters
+    ----------
+    df_l1_1h : polars.DataFrame
+        Hourly Aurora 3000 L1 DataFrame containing ``date_time``,
+        ``SCA*_mean``, ``BSC*_mean`` (Mm^-1), ``RH_mean`` (%), and coverage.
+    config : NepheConfig or None, optional
+        Truncation, fallback SAE, humidity, and physical bound parameters.
+
+    Returns
+    -------
+    polars.DataFrame
+        Hourly L2 Aurora 3000 DataFrame with truncation-corrected scattering
+        and backscattering (Mm^-1) and diagnostic QC fields.
     """
     cfg = config or NepheConfig()
     if df_l1_1h.is_empty():
@@ -1816,6 +2015,7 @@ def process_aurora_l1_to_l2(
     df = df.with_columns(bsf_exprs)
 
     g_exprs: list[pl.Expr] = []
+    # Andrews et al. (2006) cubic fit relating hemispheric BSF to asymmetry g.
     for wl in (635, 525, 450):
         b = pl.col(f"BSF_{wl}")
         g_val = -7.143889 * (b ** 3) + 7.464439 * (b ** 2) - 3.96356 * b + 0.9893
@@ -1852,7 +2052,28 @@ def run_aurora_workflow(
     write_l1_parquets: bool = True,
     run_l2: bool = False,
 ) -> NepheWorkflowResult:
-    """Orchestrate Aurora 3000 L0 -> L1 processing and optional L1 -> L2 truncation correction."""
+    """Orchestrate Aurora 3000 L0-to-L1 calibration and optional L2 truncation.
+
+    Parameters
+    ----------
+    l0_parquet_path : str or pathlib.Path
+        Path to the Aurora 3000 L0 Parquet dataset.
+    output_dir : str, pathlib.Path, or None, optional
+        Directory for exporting L1 and optional ``Aurora_L2_1h.parquet`` files.
+    config : NepheConfig or None, optional
+        Configuration governing L0-to-L1 QC and L1-to-L2 truncation.
+    zeros_df : polars.DataFrame or None, optional
+        Optional pre-extracted Zero Check catalog.
+    write_l1_parquets : bool, optional
+        Write streamed L1 Parquets when ``output_dir`` is specified.
+    run_l2 : bool, optional
+        Also execute :func:`process_aurora_l1_to_l2` on the hourly L1 table.
+
+    Returns
+    -------
+    NepheWorkflowResult
+        Workflow container populated with L1 catalogs/tables and optional ``l2_1h``.
+    """
     cfg = config or NepheConfig()
     res = process_aurora_l0_to_l1(
         l0_parquet_path,

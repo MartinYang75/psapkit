@@ -1,4 +1,10 @@
-"""Optional wind-vector decomposition and hourly meteorology aggregation."""
+"""Meteorological wind-vector decomposition and hourly aggregation.
+
+Converts meteorological wind speed (m/s) and direction (degrees clockwise
+from true north, indicating wind origin) into zonal/meridional vector
+components, aggregates left-labeled hourly averages, and evaluates sub-hourly
+wind-direction contamination against static or epoch-specific station sectors.
+"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -19,6 +25,7 @@ def _single_sector_expr(wd_norm: pl.Expr, valid_wd: pl.Expr, sector: tuple[float
         return valid_wd
     lo = float(sector[0]) % 360.0
     hi = float(sector[1]) % 360.0
+    # Wrap-around sectors (lo > hi, e.g. 340-20 deg) require OR instead of AND.
     in_sec = (wd_norm >= lo) & (wd_norm <= hi) if lo <= hi else (wd_norm >= lo) | (wd_norm <= hi)
     return (valid_wd & in_sec).fill_null(False)
 
@@ -60,7 +67,27 @@ def _wd_in_sector_expr(
 
 
 def compute_uv_wind(df: pl.DataFrame, speed_col: str = "wind_speed", direction_col: str = "wind_direction") -> pl.DataFrame:
-    """Add eastward (u) and northward (v) wind components from meteorological direction."""
+    """Compute eastward (``u_wind``) and northward (``v_wind``) wind components.
+
+    Follows the meteorological convention where direction denotes where the
+    wind blows *from* (0 deg = north, 90 deg = east), so ``u = -ws * sin(dir)``
+    and ``v = -ws * cos(dir)`` in m/s.
+
+    Parameters
+    ----------
+    df : polars.DataFrame
+        Input DataFrame containing wind speed (m/s) and meteorological direction
+        (deg) columns.
+    speed_col : str, optional
+        Column name holding scalar wind speed in m/s.
+    direction_col : str, optional
+        Column name holding meteorological wind direction in degrees.
+
+    Returns
+    -------
+    polars.DataFrame
+        Input DataFrame with added ``u_wind`` and ``v_wind`` (m/s) columns.
+    """
     if speed_col not in df.columns or direction_col not in df.columns:
         raise ValueError("wind speed and direction columns are required")
     direction = pl.col(direction_col).cast(pl.Float64) * (math.pi / 180.0)
@@ -73,7 +100,33 @@ def aggregate_meteo_hourly(
     wd_contam_sector: tuple[float, float] | None = None,
     wd_contam_sectors: tuple[tuple[datetime | None, tuple[float, float]], ...] | None = None,
 ) -> pl.DataFrame:
-    """Aggregate numeric meteo fields to left-labeled hourly means and optional 1-min sector flag."""
+    """Aggregate meteorological observations into left-labeled hourly averages.
+
+    When ``u_wind`` and ``v_wind`` are present, reconstructs hourly vector-mean
+    wind speed (m/s) and direction (deg). If a contamination sector or epoch
+    schedule is provided, evaluates sub-hourly observations to compute
+    ``has_wd_contam_1m`` (true if any observation in the hour lies within the
+    contaminated sector).
+
+    Parameters
+    ----------
+    df : polars.DataFrame
+        Sub-hourly or hourly meteorology DataFrame indexed by ``timestamp_col``.
+    timestamp_col : str, optional
+        Timestamp column name used for dynamic hourly grouping.
+    wd_contam_sector : tuple of (float, float) or None, optional
+        Static contaminated wind-direction range ``(min_deg, max_deg)`` in
+        degrees (0-360).
+    wd_contam_sectors : tuple of (datetime or None, tuple of (float, float)) or None, optional
+        Time-ordered ``(start_time, (min_deg, max_deg))`` epoch rules for
+        piecewise wind-sector contamination screening.
+
+    Returns
+    -------
+    polars.DataFrame
+        Hourly aggregated meteorology DataFrame with vector-averaged wind fields
+        (when ``u_wind``/``v_wind`` exist) and optional ``has_wd_contam_1m``.
+    """
     values = [c for c, dtype in zip(df.columns, df.dtypes) if c != timestamp_col and dtype.is_numeric()]
     if not values:
         raise ValueError("No numeric meteorological columns to aggregate")

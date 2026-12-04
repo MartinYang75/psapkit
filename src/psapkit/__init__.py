@@ -1,4 +1,8 @@
-"""General-purpose three-band PSAP and Aurora nephelometer processing."""
+"""Top-level public API for PSAP, Aurora 3000, and meteorology processing.
+
+Exports decoders, ingestion pipelines, absorption/scattering corrections,
+flow calibrations, automated QA/QC screening, and joint dataset builders.
+"""
 from .decoder import decode_psap_hex, validate_decoded
 from .pipeline import parse_raw_file, process_raw_to_l1
 from .absorption import (
@@ -6,6 +10,7 @@ from .absorption import (
     VIRKKULA2010_PARAMS,
     apply_bond1999_correction,
     apply_virkkula2010_correction,
+    compute_angstrom_exponents,
     compute_psap_absorption,
     interpolate_scattering_to_psap,
     process_l1_to_l1_5,
@@ -40,6 +45,7 @@ __all__ = [
     "interpolate_scattering_to_psap",
     "apply_bond1999_correction",
     "apply_virkkula2010_correction",
+    "compute_angstrom_exponents",
     "process_l1_to_l1_5",
     "apply_flow_calibration",
     "process_l1_5_to_l2",
