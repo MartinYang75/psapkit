@@ -98,7 +98,6 @@ joint_cfg = ScreeningConfig(
     wd_contam_mode="1m",
     psap_blacklist="data/psap_blacklist.csv",
     nephe_blacklist="data/aurora_blacklist.csv",
-    pack_flags_hex=True,
 )
 integrated = build_integrated_hourly_dataset(
     psap_df=psap.l1_5,
@@ -125,9 +124,9 @@ integrated = build_integrated_hourly_dataset(
 
 * PSAP Raw → L1: `parse_raw_file` / `process_raw_to_l1`; supports one file, a directory, and readable file-like objects.
 * PSAP L1 → L1.5: `compute_psap_absorption` / `process_l1_to_l1_5`; provides `spot_id`, `tr_recomputed_*`, `sigma_0_*`, `sigma_b1999_nsc_*` (Bond et al., 1999 without scattering subtraction), and hourly (default) or 1-minute resolution.
-* PSAP L1.5 → L2: `process_l1_5_to_l2`; adds QA flags (`flag_clean_psap`, etc.) without modifying or removing any numeric values.
-* Aurora L0 → L1 → L2: `process_aurora_l0_to_l1` / `process_aurora_l1_to_l2` / `run_aurora_workflow`; performs segmented zero check, span check, and `no_cut` truncation correction (`SCA*_L2`, `BSC*_L2`).
-* Integrated L2: `build_integrated_hourly_dataset`; interpolates Aurora scattering (`sca_*`, `bsc_*`) to PSAP bands (`467/530/660 nm`), applies Bond et al. (1999) and Virkkula (2010) corrections, derives `ssa_*`/`sae_*`/`aae_*`, and packs QC flags (`qc_flags_hex`).
+* PSAP L1.5 → L2: `process_l1_5_to_l2`; adds QA flags (`flag_clean_psap`, etc.) without modifying numeric observations, and derives `aae_b1999_nsc_467_660` from 24-h centered clean-pooled rolling means (`[t - 12h, t + 11h]`, min 12 hours).
+* Aurora L0 → L1 → L2: `process_aurora_l0_to_l1` / `process_aurora_l1_to_l2` / `run_aurora_workflow`; performs segmented zero check, span check, and `no_cut` truncation correction (`SCA*_L2`, `BSC*_L2`, preserving `BSC*_L2` for audit when `flag_bsc_gt_sca` triggers while nulling `BSF_*`/`g_*`).
+* Integrated L2: `build_integrated_hourly_dataset`; interpolates Aurora scattering (`sca_*`, `bsc_*`) to PSAP bands (`467/530/660 nm`), applies Bond et al. (1999) and Virkkula (2010) corrections (nulling downstream joint absorption on `flag_bsc_gt_sca`), derives clean-pooled 24-h centered `ssa_*`/`sae_450_635`/`aae_*` while keeping only 1-h extensive outputs, and optionally packs QC flags (`qc_flags_hex` when `pack_flags_hex=True`).
 
 Optional stage outputs accept `.parquet` and `.csv` paths. The optional meteorology module includes UV wind decomposition and hourly aggregation.
 

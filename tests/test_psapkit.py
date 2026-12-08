@@ -230,8 +230,10 @@ def test_l1_5_bond1999_and_clean_background_subset():
     assert "sigma_b1999_green" not in result.l1_5.columns
     assert "flag_has_psap" in result.l2.columns
     assert "flag_spike_10m" in result.l2.columns
-    # flag_clean_psap must always be a subset of flag_has_psap & ~flag_wind_contam
-    invalid_clean = result.l2.filter(pl.col("flag_clean_psap") & (~(pl.col("flag_has_psap") & (~pl.col("flag_wind_contam")))))
+    # flag_clean_psap must always be a subset of flag_has_psap & ~flag_wind_contam & ~flag_tr_low
+    invalid_clean = result.l2.filter(
+        pl.col("flag_clean_psap") & (~(pl.col("flag_has_psap") & (~pl.col("flag_wind_contam")) & (~pl.col("flag_tr_low"))))
+    )
     assert invalid_clean.height == 0
 
     cal_result = run_psap_workflow(REAL_SAMPLES[0], flow_config=FlowCalibrationConfig.dome_c_default())
@@ -287,11 +289,16 @@ def test_interpolate_scattering_preserves_original_wavelengths():
     assert out["sca_467_interp"][0] == pytest.approx(10.0 * (467.0 / 450.0) ** (-1.2))
     assert out["sca_530_interp"][0] == pytest.approx(8.0 * (530.0 / 525.0) ** (-1.4))
     assert out["sca_660_interp"][0] == pytest.approx(6.0 * (660.0 / 635.0) ** (-1.5))
-    # Extreme SAE clamped to (0.0, 2.0)
+    # Explicit clamp_sae=(0.0, 2.0) caps (-0.5, 4.0) to (0.0, 2.0)
     assert out["sca_467_interp"][1] == pytest.approx(20.0)
     assert out["sca_530_interp"][1] == pytest.approx(16.0 * (530.0 / 525.0) ** (-2.0))
     # Negative sca_450 & null sae_eff_450 falls back to default_sae=1.3
     assert out["sca_467_interp"][2] == pytest.approx(-0.5 * (467.0 / 450.0) ** (-1.3))
+
+    # Default clamp_sae=(-1.0, 3.0) preserves negative winter/coarse SAE (-0.5) and clamps 4.0 to 3.0
+    out_default = interpolate_scattering_to_psap(df)
+    assert out_default["sca_467_interp"][1] == pytest.approx(20.0 * (467.0 / 450.0) ** (0.5))
+    assert out_default["sca_530_interp"][1] == pytest.approx(16.0 * (530.0 / 525.0) ** (-3.0))
 
 
 def test_bond1999_with_and_without_scattering():
@@ -464,10 +471,13 @@ def test_separate_blacklists_half_open_and_scope():
 
 
 def test_flags_hex_roundtrip_and_zero_transient_diagnostics():
+    assert ScreeningConfig().pack_flags_hex is False
+    assert len(CANONICAL_FLAG_BITS) == 18
+    assert len(set(CANONICAL_FLAG_BITS)) == 18
+
     row = {name: (name in {"flag_has_psap", "flag_has_nephe", "flag_has_meteo"}) for name in CANONICAL_FLAG_BITS}
     df = pl.DataFrame([row])
     encoded = encode_flags_hex(df, drop_bool_cols=True)
-    assert len(CANONICAL_FLAG_BITS) == 18
     assert encoded["qc_flags_hex"][0] == "00007"
     assert all(c not in encoded.columns for c in CANONICAL_FLAG_BITS)
     decoded_df = decode_flags_hex(encoded)
@@ -477,12 +487,37 @@ def test_flags_hex_roundtrip_and_zero_transient_diagnostics():
         assert decoded_df[name][0] is expected
         assert decoded_series[name][0] is expected
 
+    # Missing flag columns (e.g., standalone PSAP without Nephe) & null booleans encode cleanly to False (0)
+    partial_df = pl.DataFrame({
+        "flag_has_psap": [True, None],
+        "flag_has_meteo": [False, True],
+        "flag_low_flow": [None, None],
+    })
+    partial_enc = encode_flags_hex(partial_df)
+    partial_dec = decode_flags_hex(partial_enc["qc_flags_hex"])
+    assert partial_dec["flag_has_psap"].to_list() == [True, False]
+    assert partial_dec["flag_has_meteo"].to_list() == [False, True]
+    assert partial_dec["flag_low_flow"].to_list() == [False, False]
+    assert partial_dec["flag_clean_joint"].to_list() == [False, False]
+
     df_l15 = pl.DataFrame({
         "timestamp": [datetime(2020, 1, 1, h) for h in range(4)],
         "flow_lpm": [1.0] * 4,
         "tr_recomputed_green": [0.95] * 4,
         "sigma_0_green": [0.01] * 4,
     })
+    # Default ScreeningConfig omits qc_flags_hex
+    out_default = process_l1_5_to_l2(df_l15)
+    assert "qc_flags_hex" not in out_default.columns
+
+    # Standalone PSAP L2 hex packing & lossless roundtrip
+    out_st_hex = process_l1_5_to_l2(df_l15, config=ScreeningConfig(pack_flags_hex=True))
+    assert "qc_flags_hex" in out_st_hex.columns
+    st_dec = decode_flags_hex(out_st_hex["qc_flags_hex"])
+    for name in CANONICAL_FLAG_BITS:
+        expected = out_st_hex[name].to_list() if name in out_st_hex.columns else [False] * 4
+        assert st_dec[name].to_list() == expected
+
     out = process_l1_5_to_l2(df_l15, config=ScreeningConfig(pack_flags_hex=True, drop_packed_flags=True))
     assert "qc_flags_hex" in out.columns
     for c in (*TRANSIENT_DIAGNOSTIC_COLS, *CANONICAL_FLAG_BITS):
@@ -542,7 +577,7 @@ def test_build_integrated_hourly_dataset_end_to_end():
         "timestamp", "sca_450", "sca_525", "sca_635", "bsc_450", "bsc_525", "bsc_635",
         "sca_467_interp", "sca_530_interp", "sca_660_interp",
         "sigma_b1999_nsc_green", "sigma_b1999_green",
-        "sigma_v2010_green", "sae_450_525", "sae_450_635", "sae_525_635",
+        "sigma_v2010_green", "sae_450_635",
         "aae_b1999_nsc_467_660", "aae_b1999_467_660", "aae_v2010_467_660",
         "ws", "wd", "temp", "pressure", "aurora_rh",
         "flag_had_zero_check", "flag_had_span_check",
@@ -550,8 +585,9 @@ def test_build_integrated_hourly_dataset_end_to_end():
     ):
         assert col in out.columns
     assert out.columns.index("sigma_0_blue") < out.columns.index("sigma_0_blue_q_corrected")
-    for col in (*TRANSIENT_DIAGNOSTIC_COLS, "fq", "q_corrected", "flag_manual_blacklist", "date_time"):
+    for col in (*TRANSIENT_DIAGNOSTIC_COLS, "fq", "q_corrected", "flag_manual_blacklist", "date_time", "sae_450_525", "sae_525_635"):
         assert col not in out.columns
+    assert not any("_24h" in c for c in out.columns)
     # Raw aurora_rh is preserved untouched & zero/span presence flags remain non-destructive
     assert out["aurora_rh"][0] is None
     assert out["aurora_rh"][1] == pytest.approx(12.3)
@@ -570,6 +606,25 @@ def test_build_integrated_hourly_dataset_end_to_end():
     assert out["flag_clean_nephe"][3] is True and out["flag_clean_joint"][3] is True
     # Hour 4: Aurora only (clean even though flag_had_zero_check=True and flag_had_span_check=True)
     assert out["flag_has_psap"][4] is False and out["flag_has_nephe"][4] is True and out["flag_clean_nephe"][4] is True and out["flag_clean_joint"][4] is False
+    assert "qc_flags_hex" not in out.columns
+
+    # Integrated L2 roundtrip verification when pack_flags_hex=True
+    out_hex = build_integrated_hourly_dataset(
+        psap_df,
+        nephe_df=nephe_df,
+        meteo_df=meteo_df,
+        screening_config=ScreeningConfig(
+            psap_blacklist=scr_cfg.psap_blacklist,
+            nephe_blacklist=scr_cfg.nephe_blacklist,
+            enable_transient_screening=False,
+            pack_flags_hex=True,
+        ),
+    )
+    assert "qc_flags_hex" in out_hex.columns
+    dec_int = decode_flags_hex(out_hex["qc_flags_hex"])
+    for bit_col in CANONICAL_FLAG_BITS:
+        assert bit_col in out_hex.columns
+        assert dec_int[bit_col].to_list() == out_hex[bit_col].to_list()
 
 
 def test_compute_angstrom_exponents_sae_and_aae():
@@ -584,33 +639,54 @@ def test_compute_angstrom_exponents_sae_and_aae():
     sig_r = 0.02
     sig_b = sig_r * (660.0 / 467.0) ** aae_true
 
-    df = pl.DataFrame({
-        # Row 0: all channels valid & above thresholds
-        # Row 1: sca_635 = 0.8 < 1.0 (only sae_450_525 valid); b1999_red <= 0 (aae_b1999 null)
-        "sca_450": [sca_450, 1.5],
-        "sca_525": [sca_525, 1.2],
-        "sca_635": [sca_635, 0.8],
-        "sigma_b1999_nsc_blue": [sig_b, sig_b],
-        "sigma_b1999_nsc_red": [sig_r, 0.0],
-        "sigma_b1999_blue": [sig_b, sig_b],
-        "sigma_b1999_red": [sig_r, -0.002],
-        "sigma_v2010_blue": [sig_b, float("nan")],
-        "sigma_v2010_red": [sig_r, sig_r],
-    })
-    out = compute_angstrom_exponents(df, min_sca_for_sae=1.0)
-    assert out["sae_450_525"][0] == pytest.approx(sae_true, abs=1e-9)
-    assert out["sae_450_635"][0] == pytest.approx(sae_true, abs=1e-9)
-    assert out["sae_525_635"][0] == pytest.approx(sae_true, abs=1e-9)
-    assert out["aae_b1999_nsc_467_660"][0] == pytest.approx(aae_true, abs=1e-9)
-    assert out["aae_b1999_467_660"][0] == pytest.approx(aae_true, abs=1e-9)
-    assert out["aae_v2010_467_660"][0] == pytest.approx(aae_true, abs=1e-9)
+    # Extreme steep SAE (> 3.0) at low positive scattering must remain unclipped
+    sae_extreme_hi = -math.log(0.45 / 0.30) / math.log(450.0 / 635.0)
 
-    assert out["sae_450_525"][1] == pytest.approx(-math.log(1.5 / 1.2) / math.log(450.0 / 525.0), abs=1e-9)
-    assert out["sae_450_635"][1] is None
-    assert out["sae_525_635"][1] is None
-    assert out["aae_b1999_nsc_467_660"][1] is None
-    assert out["aae_b1999_467_660"][1] is None
-    assert out["aae_v2010_467_660"][1] is None
+    df = pl.DataFrame({
+        # Row 0: nominal channels above 1.0
+        # Row 1: sub-1.0 positive channels (450=0.45, 635=0.30) -> computed & unclipped under default (> 0.0)
+        # Row 2: zero/negative scattering -> must stay None
+        "sca_450": [sca_450, 0.45, 0.0],
+        "sca_525": [sca_525, 0.10, 0.2],
+        "sca_635": [sca_635, 0.30, -0.1],
+        "sigma_b1999_nsc_blue": [sig_b, sig_b, sig_b],
+        "sigma_b1999_nsc_red": [sig_r, 0.0, sig_r],
+        "sigma_b1999_blue": [sig_b, sig_b, sig_b],
+        "sigma_b1999_red": [sig_r, -0.002, sig_r],
+        "sigma_v2010_blue": [sig_b, float("nan"), sig_b],
+        "sigma_v2010_red": [sig_r, sig_r, sig_r],
+    })
+    out_default = compute_angstrom_exponents(df)
+    assert "sae_450_525" not in out_default.columns
+    assert "sae_525_635" not in out_default.columns
+    assert out_default["sae_450_635"][0] == pytest.approx(sae_true, abs=1e-9)
+    assert out_default["aae_b1999_nsc_467_660"][0] == pytest.approx(aae_true, abs=1e-9)
+    assert out_default["aae_b1999_467_660"][0] == pytest.approx(aae_true, abs=1e-9)
+    assert out_default["aae_v2010_467_660"][0] == pytest.approx(aae_true, abs=1e-9)
+
+    assert out_default["sae_450_635"][1] == pytest.approx(sae_extreme_hi, abs=1e-9)
+    assert out_default["sae_450_635"][2] is None
+    assert out_default["aae_b1999_nsc_467_660"][1] is None
+    assert out_default["aae_b1999_467_660"][1] is None
+    assert out_default["aae_v2010_467_660"][1] is None
+
+    # Explicit min_sca_for_sae=1.0 still applies >= 1.0 gate when requested
+    out_strict = compute_angstrom_exponents(df, min_sca_for_sae=1.0)
+    assert out_strict["sae_450_635"][1] is None
+
+    # SSA > 1.0 under slight negative absorption must NOT be clipped to [0, 1]
+    neg_abs = pl.DataFrame({
+        "timestamp": [datetime(2020, 1, 1)],
+        "tr_recomputed_blue": [0.95], "tr_recomputed_green": [0.95], "tr_recomputed_red": [0.95],
+        "sigma_0_blue_q_corrected": [0.001], "sigma_0_green_q_corrected": [0.001], "sigma_0_red_q_corrected": [0.001],
+        "sca_467_interp": [1.0], "sca_530_interp": [1.0], "sca_660_interp": [1.0],
+    })
+    b_res = apply_bond1999_correction(neg_abs)
+    v_res = apply_virkkula2010_correction(b_res)
+    assert b_res["sigma_b1999_green"][0] < 0.0
+    assert v_res["sigma_v2010_green"][0] < 0.0
+    assert b_res["ssa_b1999_green"][0] > 1.0
+    assert v_res["ssa_v2010_green"][0] > 1.0
 
 
 def test_transient_detection_uses_nsc_and_ignores_aurora_scattering():
@@ -756,3 +832,180 @@ def test_standalone_psap_l2_schema_clean_no_nephe_cols():
     assert "flag_base_candidate" in out_full.columns
     assert "flag_transient" in out_full.columns
     assert "fq" in out_full.columns
+
+
+def test_24h_centered_intensive_aops_and_bsc_gt_sca_blocking():
+    import math
+
+    # 36 clean-baseline hours + 14 sparse tail hours (days separated by a gap so rolling windows isolate)
+    hours = [datetime(2020, 1, 1) + timedelta(hours=i) for i in range(36)]
+    sparse_hours = [datetime(2020, 2, 1) + timedelta(hours=i) for i in range(10)]
+    all_hours = hours + sparse_hours
+    n = len(all_hours)
+
+    # Set clean baselines; include legitimate negative noise at hour 6 (-0.004) in PSAP,
+    # huge pollution spike at hour 5 (wind contaminated -> excluded from 24h window!),
+    # hour 10 PSAP-blacklisted (Nephe stays clean!), hour 14 flag_bsc_gt_sca=True (sca/bsc preserved, joint blocked!).
+    k_b = 1.5557 * 0.90 + 1.0227
+    s0_blue = [0.05 * k_b] * n
+    s0_green = [0.04 * k_b] * n
+    s0_red = [0.025 * k_b] * n
+    s0_blue[0] = 0.08 * k_b
+    s0_green[0] = 0.06 * k_b
+    s0_red[0] = 0.03 * k_b
+    s0_blue[23] = 0.07 * k_b
+    s0_green[23] = 0.05 * k_b
+    s0_red[23] = 0.028 * k_b
+    s0_blue[24] = 0.20 * k_b  # outside hour 12's [0..23] window, inside hour 13's [1..24] window
+    s0_green[24] = 0.16 * k_b
+    s0_red[24] = 0.08 * k_b
+    # Clean hour 6 has valid negative noise (must NOT be clipped to 0 before averaging)
+    s0_blue[6] = -0.004 * k_b
+    s0_red[6] = -0.004 * k_b
+    # Contaminated wind hour 5 has giant spike (must NOT enter neighbor 24h average)
+    s0_blue[5] = 50.0 * k_b
+    s0_green[5] = 40.0 * k_b
+    s0_red[5] = 30.0 * k_b
+
+    sca_450 = [1.0] * n
+    sca_525 = [0.8] * n
+    sca_635 = [0.5] * n
+    sca_450[5], sca_525[5], sca_635[5] = 500.0, 400.0, 300.0
+    bsc_450 = [0.12] * n
+    bsc_525 = [0.10] * n
+    bsc_635 = [0.07] * n
+    bsc_450[14], bsc_525[14], bsc_635[14] = 4.5, 4.3, 4.2  # shutter-stick glitch
+
+    psap_df = pl.DataFrame({
+        "timestamp": all_hours,
+        "spot_id": [1] * n,
+        "flow_lpm": [1.0] * n,
+        "flow_lpm_q_corrected": [1.0] * n,
+        "tr_recomputed_blue": [0.90] * n,
+        "tr_recomputed_green": [0.90] * n,
+        "tr_recomputed_red": [0.90] * n,
+        "sigma_0_blue": s0_blue,
+        "sigma_0_green": s0_green,
+        "sigma_0_red": s0_red,
+        "sigma_0_blue_q_corrected": s0_blue,
+        "sigma_0_green_q_corrected": s0_green,
+        "sigma_0_red_q_corrected": s0_red,
+        "sigma_b1999_nsc_blue": [v / k_b for v in s0_blue],
+        "sigma_b1999_nsc_green": [v / k_b for v in s0_green],
+        "sigma_b1999_nsc_red": [v / k_b for v in s0_red],
+    })
+    nephe_df = pl.DataFrame({
+        "date_time": all_hours,
+        "SCA450_L2": sca_450,
+        "SCA525_L2": sca_525,
+        "SCA635_L2": sca_635,
+        "BSC450_L2": bsc_450,
+        "BSC525_L2": bsc_525,
+        "BSC635_L2": bsc_635,
+        "sae_eff_450": [1.5] * n,
+        "sae_eff_525": [1.5] * n,
+        "sae_eff_635": [1.5] * n,
+        "RH_mean": [10.0] * n,
+        "n_zero_rows": [0] * n,
+        "n_span_rows": [0] * n,
+        "l2_qc_flag": [0] * n,
+        "flag_bsc_gt_sca": [i == 14 for i in range(n)],
+        "is_rayleigh_leak_suspect": [False] * n,
+    })
+    meteo_df = pl.DataFrame({
+        "timestamp": all_hours,
+        "ws": [5.0] * n,
+        "wd": [30.0 if i == 5 else 200.0 for i in range(n)],
+        "temp": [-30.0] * n,
+        "pressure": [650.0] * n,
+        "has_wd_contam_1m": [i == 5 for i in range(n)],
+    })
+    cfg = ScreeningConfig(
+        psap_blacklist=pl.DataFrame({"start_time": [all_hours[10]], "end_time": [all_hours[11]]}),
+        enable_transient_screening=False,
+    )
+
+    out_int = build_integrated_hourly_dataset(psap_df, nephe_df=nephe_df, meteo_df=meteo_df, screening_config=cfg)
+    out_st = process_l1_5_to_l2(psap_df, meteo_df=meteo_df, config=cfg)
+
+    # Zero *_24h extensive cols and zero sae_450_525 / sae_525_635
+    assert not any("_24h" in c for c in out_int.columns)
+    assert not any("_24h" in c for c in out_st.columns)
+    assert "sae_450_525" not in out_int.columns and "sae_525_635" not in out_int.columns
+
+    # Exact standalone vs integrated parity on aae_b1999_nsc_467_660
+    assert out_st["aae_b1999_nsc_467_660"].to_list() == pytest.approx(
+        out_int["aae_b1999_nsc_467_660"].to_list(), nan_ok=True
+    )
+
+    # At hour 12 ([t-12h..t+11h] = 0..23): clean PSAP excludes hour 5 (wind) and hour 10 (bl), includes 0..23 (incl -0.004 at hr 6 and hr 14!)
+    clean_psap_0_23 = [i for i in range(24) if i not in (5, 10)]
+    b_nsc_mean_12 = sum(s0_blue[i] / k_b for i in clean_psap_0_23) / len(clean_psap_0_23)
+    r_nsc_mean_12 = sum(s0_red[i] / k_b for i in clean_psap_0_23) / len(clean_psap_0_23)
+    expected_aae_nsc_12 = -math.log(b_nsc_mean_12 / r_nsc_mean_12) / math.log(467.0 / 660.0)
+    assert out_int["aae_b1999_nsc_467_660"][12] == pytest.approx(expected_aae_nsc_12, abs=1e-9)
+
+    # Joint 24h mean at hour 12 also excludes hour 14 (flag_bsc_gt_sca=True)
+    clean_joint_0_23 = [i for i in range(24) if i not in (5, 10, 14)]
+    sca530_12 = 0.8 * (530.0 / 525.0) ** (-1.5)
+    sig_g_12 = sum(out_int["sigma_v2010_green"][i] for i in clean_joint_0_23) / len(clean_joint_0_23)
+    assert out_int["ssa_v2010_green"][12] == pytest.approx(sca530_12 / (sca530_12 + sig_g_12), abs=1e-9)
+
+    # At hour 13 ([1..24]): skips hour 0 and picks up hour 24 -> strictly shifts mean vs hour 12
+    assert out_int["aae_b1999_nsc_467_660"][13] > out_int["aae_b1999_nsc_467_660"][12]
+
+    # Contaminated hour 5: all intensive AOPs nulled
+    for c in ("aae_b1999_nsc_467_660", "sae_450_635", "ssa_v2010_green", "aae_b1999_467_660", "aae_v2010_467_660"):
+        assert out_int[c][5] is None
+
+    # PSAP-blacklisted hour 10: sae_450_635 survives (flag_clean_nephe=True), PSAP & joint AOPs nulled
+    assert out_int["flag_clean_nephe"][10] is True and out_int["flag_clean_psap"][10] is False
+    assert out_int["sae_450_635"][10] is not None
+    assert out_int["aae_b1999_nsc_467_660"][10] is None
+    assert out_int["ssa_v2010_green"][10] is None
+
+    # flag_bsc_gt_sca=True at hour 14: sca/bsc preserved for audit, downstream joint columns nulled
+    assert out_int["flag_bsc_gt_sca"][14] is True
+    assert out_int["sca_525"][14] == pytest.approx(0.8)
+    assert out_int["bsc_525"][14] == pytest.approx(4.3)
+    assert out_int["flag_clean_nephe"][14] is False and out_int["flag_clean_joint"][14] is False
+    for blocked in (
+        "sigma_b1999_green", "sigma_v2010_green", "ssa_b1999_green",
+        "ssa_v2010_green", "sae_450_635", "aae_b1999_467_660", "aae_v2010_467_660",
+    ):
+        assert out_int[blocked][14] is None
+
+    # Isolated 10-hour sparse block (2020-02-01, < 12 clean hours): min_samples=12 yields None
+    for i in range(36, n):
+        assert out_int["aae_b1999_nsc_467_660"][i] is None
+        assert out_int["sae_450_635"][i] is None
+        assert out_int["ssa_v2010_green"][i] is None
+
+
+def test_default_tr_screening_excludes_low_transmittance():
+    assert ScreeningConfig().enable_tr_screening is True
+    ts = [datetime(2021, 1, 1, h) for h in range(4)]
+    df_l15 = pl.DataFrame({
+        "timestamp": ts,
+        "flow_lpm_q_corrected": [1.0] * 4,
+        "tr_recomputed_blue": [0.90, 0.69, 0.80, 0.92],
+        "tr_recomputed_green": [0.92, 0.72, 0.85, 0.65],
+        "tr_recomputed_red": [0.95, 0.75, 0.88, 0.72],
+        "sigma_0_blue_q_corrected": [0.02] * 4,
+        "sigma_0_green_q_corrected": [0.015] * 4,
+        "sigma_0_red_q_corrected": [0.01] * 4,
+        "sigma_b1999_nsc_blue": [0.01] * 4,
+        "sigma_b1999_nsc_green": [0.008] * 4,
+        "sigma_b1999_nsc_red": [0.006] * 4,
+    })
+
+    out_default = process_l1_5_to_l2(df_l15, config=ScreeningConfig(enable_transient_screening=False))
+    assert out_default["flag_tr_low"].to_list() == [False, True, False, True]
+    assert out_default["flag_clean_psap"].to_list() == [True, False, True, False]
+
+    out_opt_out = process_l1_5_to_l2(
+        df_l15,
+        config=ScreeningConfig(enable_transient_screening=False, enable_tr_screening=False),
+    )
+    assert out_opt_out["flag_tr_low"].to_list() == [False, True, False, True]
+    assert out_opt_out["flag_clean_psap"].to_list() == [True, True, True, True]

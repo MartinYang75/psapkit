@@ -329,7 +329,7 @@ def _pairwise_sae_expr(df: pl.DataFrame, wl_a: int, wl_b: int) -> pl.Expr | None
 
 def interpolate_scattering_to_psap(
     df: pl.DataFrame,
-    clamp_sae: tuple[float, float] = (0.0, 2.0),
+    clamp_sae: tuple[float, float] = (-1.0, 3.0),
     default_sae: float = 1.3,
 ) -> pl.DataFrame:
     """Interpolate Aurora 3000 L2 scattering to PSAP center wavelengths.
@@ -597,14 +597,16 @@ def _angstrom_expr(
 def compute_angstrom_exponents(
     df: pl.DataFrame,
     *,
-    min_sca_for_sae: float = 1.0,
+    min_sca_for_sae: float = 0.0,
 ) -> pl.DataFrame:
     """Compute Scattering (SAE) and Absorption (AAE) Angstrom exponents.
 
     Evaluates ``-ln(x_1 / x_2) / ln(lambda_1 / lambda_2)`` across Aurora
-    scattering pairs (450/525, 450/635, 525/635 nm where both bands meet
-    ``min_sca_for_sae``) and PSAP 467/660 nm pairs for Bond et al. (1999) and
-    Virkkula (2010) absorption products (where both bands are strictly positive).
+    450/635 nm scattering (``sae_450_635``, where both bands are finite and
+    strictly positive by default, or satisfy ``min_sca_for_sae`` when > 0)
+    and PSAP 467/660 nm pairs for Bond et al. (1999) and Virkkula (2010)
+    absorption products (where both bands are strictly positive). Neither SAE nor
+    AAE outputs are clipped to fixed bounds.
 
     Parameters
     ----------
@@ -612,19 +614,17 @@ def compute_angstrom_exponents(
         DataFrame containing Aurora ``sca_*`` and/or PSAP ``sigma_*`` (Mm^-1)
         columns.
     min_sca_for_sae : float, optional
-        Minimum scattering coefficient threshold (Mm^-1, inclusive) required on
-        both wavelengths before computing SAE (default 1.0 Mm^-1).
+        Optional minimum scattering threshold (Mm^-1). Defaults to ``0.0``
+        (requiring both channels strictly ``> 0.0`` Mm^-1 and finite).
 
     Returns
     -------
     polars.DataFrame
-        DataFrame augmented with available ``sae_*`` and ``aae_*`` columns
-        (dimensionless).
+        DataFrame augmented with ``sae_450_635`` and available ``aae_*``
+        columns (dimensionless).
     """
     sae_specs = (
-        (450, 525, "sae_450_525"),
         (450, 635, "sae_450_635"),
-        (525, 635, "sae_525_635"),
     )
     aae_specs = (
         ("sigma_b1999_nsc_blue", "sigma_b1999_nsc_red", "aae_b1999_nsc_467_660"),
@@ -644,13 +644,15 @@ def compute_angstrom_exponents(
                 exprs.append(pl.lit(None, dtype=pl.Float64).alias(out_col))
         return df.with_columns(exprs) if exprs else df
 
+    sae_closed = float(min_sca_for_sae) > 0.0
+    sae_min = float(min_sca_for_sae) if sae_closed else 0.0
     for w1, w2, out_col in sae_specs:
         c1, c2 = f"sca_{w1}", f"sca_{w2}"
         if c1 in df.columns and c2 in df.columns:
             exprs.append(
                 _angstrom_expr(
                     c1, float(w1), c2, float(w2),
-                    min_val=float(min_sca_for_sae), closed_min=True,
+                    min_val=sae_min, closed_min=sae_closed,
                 ).alias(out_col)
             )
     for cb, cr, out_col in aae_specs:

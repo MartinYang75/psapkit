@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import math
 from pathlib import Path
 from typing import Literal
 
@@ -88,7 +89,7 @@ CANONICAL_L2_COLUMN_ORDER: tuple[str, ...] = (
     "sca_467_interp", "sca_530_interp", "sca_660_interp",
     "ssa_b1999_blue", "ssa_b1999_green", "ssa_b1999_red",
     "ssa_v2010_blue", "ssa_v2010_green", "ssa_v2010_red",
-    "sae_450_525", "sae_450_635", "sae_525_635",
+    "sae_450_635",
     "aae_b1999_nsc_467_660", "aae_b1999_467_660", "aae_v2010_467_660",
     "ws", "wd", "temp", "pressure", "aurora_rh",
     "flag_has_psap", "flag_has_nephe", "flag_has_meteo",
@@ -130,9 +131,13 @@ class ScreeningConfig:
         Minimum valid PSAP flow rate (L/min); lower or null values raise
         ``flag_low_flow``.
     tr_low_threshold : float, optional
-        Informational low-transmittance cutoff raising ``flag_tr_low``
-        (excluded from ``flag_clean_psap`` only when ``enable_tr_screening``
-        is ``True``).
+        Minimum valid transmittance cutoff raising ``flag_tr_low`` when any
+        band drops below ``tr_low_threshold`` (excluded from ``flag_clean_psap``
+        when ``enable_tr_screening`` is ``True``).
+    enable_tr_screening : bool, optional
+        Whether to exclude ``flag_tr_low`` (``Tr < 0.70``) hours from
+        ``flag_clean_psap`` (defaults to ``True``, aligned with WMO/GAW Report
+        No. 227 and Virkkula et al., 2022 Sect. 2.4).
     wd_contam_sector : tuple of (float, float), optional
         Default station contamination wind-direction sector ``(min_deg, max_deg)``
         in degrees (0-360).
@@ -193,7 +198,7 @@ class ScreeningConfig:
     plume_long_threshold: float = 2.5
     plume_max_gap: int = 3
     enable_flow_screening: bool = True
-    enable_tr_screening: bool = False
+    enable_tr_screening: bool = True
     enable_wind_screening: bool = True
     wd_contam_sectors: tuple[tuple[datetime | None, tuple[float, float]], ...] | None = None
     wd_contam_mode: Literal["1m", "1h"] = "1m"
@@ -252,14 +257,15 @@ def encode_flags_hex(
 
     Encodes each column in ``flag_cols`` as bit ``k`` (``1 << k``) into a
     zero-padded uppercase hexadecimal string (width >= 4 hex digits; 5 digits
-    for the 18 canonical flags in :data:`CANONICAL_FLAG_BITS`).
+    for the 18 canonical flags in :data:`CANONICAL_FLAG_BITS`). Columns absent
+    from ``df`` and ``null`` entries are explicitly encoded as ``False`` (0).
 
     Parameters
     ----------
     df : polars.DataFrame
         Input L2 DataFrame containing boolean QC flag columns.
     flag_cols : tuple of str, optional
-        Ordered bit definitions matching bit positions ``0..len-1``.
+        Ordered unique bit definitions matching bit positions ``0..len-1``.
     out_col : str, optional
         Output column name for the hexadecimal bitmask string.
     drop_bool_cols : bool, optional
@@ -272,9 +278,11 @@ def encode_flags_hex(
     """
     if len(flag_cols) > 64:
         raise ValueError("encode_flags_hex supports at most 64 flag columns")
+    if len(set(flag_cols)) != len(flag_cols):
+        raise ValueError("flag_cols must not contain duplicate flag names")
     width = max(4, (len(flag_cols) + 3) // 4)
     masks = np.zeros(df.height, dtype=np.uint64)
-    # Accumulate bit k as (1 << k) in uint64 to support up to 64 QC flags.
+    # Accumulate bit k as (1 << k) in uint64; absent cols & nulls remain 0 (False).
     for bit_idx, col_name in enumerate(flag_cols):
         if col_name in df.columns:
             arr = df[col_name].cast(pl.Boolean).fill_null(False).to_numpy().astype(np.uint64)
@@ -300,7 +308,7 @@ def decode_flags_hex(
     hex_series_or_df : polars.DataFrame or polars.Series
         Either a DataFrame holding ``col`` or a standalone hexadecimal Series.
     flag_cols : tuple of str, optional
-        Ordered flag names matching bit positions ``0..len-1``.
+        Ordered unique flag names matching bit positions ``0..len-1``.
     col : str, optional
         Column name to decode when ``hex_series_or_df`` is a DataFrame.
 
@@ -312,6 +320,8 @@ def decode_flags_hex(
     """
     if len(flag_cols) > 64:
         raise ValueError("decode_flags_hex supports at most 64 flag columns")
+    if len(set(flag_cols)) != len(flag_cols):
+        raise ValueError("flag_cols must not contain duplicate flag names")
     if isinstance(hex_series_or_df, pl.DataFrame):
         if col not in hex_series_or_df.columns:
             raise ValueError(f"Column {col!r} not found in DataFrame")
@@ -321,7 +331,7 @@ def decode_flags_hex(
         series = hex_series_or_df
         base_df = None
 
-    parsed = [int(v, 16) if v is not None else None for v in series.to_list()]
+    parsed = [int(str(v).strip(), 16) if v is not None else None for v in series.to_list()]
     decoded = [
         pl.Series(name, [None if val is None else bool((val >> i) & 1) for val in parsed], dtype=pl.Boolean)
         for i, name in enumerate(flag_cols)
@@ -584,6 +594,148 @@ def _has_nephe_context(df: pl.DataFrame, cfg: ScreeningConfig) -> bool:
     return (cfg.nephe_blacklist is not None) or any(c in _NEPHE_CONTEXT_COLS for c in df.columns)
 
 
+def _compute_24h_intensive_aops(df: pl.DataFrame, *, has_nephe_ctx: bool) -> pl.DataFrame:
+    """Derive intensive AOPs from clean-pooled 24-h centered rolling means.
+
+    Follows Virkkula et al. (2022, Sect. 2.4): averages are evaluated after
+    finalizing ``flag_clean_psap``, ``flag_clean_nephe``, and ``flag_clean_joint``
+    on a continuous 1-h calendar grid over ``[t - 12h, t + 11h]`` requiring at
+    least 12 valid clean hours (retaining negative noise prior to averaging).
+    Temporary 24-h extensive averages are discarded and never returned.
+    """
+    out = df.drop([c for c in ("sae_450_525", "sae_525_635") if c in df.columns])
+
+    has_nsc_pair = {"sigma_b1999_nsc_blue", "sigma_b1999_nsc_red"}.issubset(out.columns)
+    sca450_col = next((c for c in ("sca_450", "SCA450_L2") if c in out.columns), None) if has_nephe_ctx else None
+    sca635_col = next((c for c in ("sca_635", "SCA635_L2") if c in out.columns), None) if has_nephe_ctx else None
+    has_sae_pair = has_nephe_ctx and (sca450_col is not None) and (sca635_col is not None)
+
+    bands_wl = (("blue", 467), ("green", 530), ("red", 660))
+    if out.is_empty():
+        empty_exprs: list[pl.Expr] = []
+        if has_nsc_pair:
+            empty_exprs.append(pl.lit(None, dtype=pl.Float64).alias("aae_b1999_nsc_467_660"))
+        if has_sae_pair:
+            empty_exprs.append(pl.lit(None, dtype=pl.Float64).alias("sae_450_635"))
+        if has_nephe_ctx:
+            for band, wl in bands_wl:
+                sca_i = f"sca_{wl}_interp"
+                if sca_i in out.columns and f"sigma_b1999_{band}" in out.columns:
+                    empty_exprs.append(pl.lit(None, dtype=pl.Float64).alias(f"ssa_b1999_{band}"))
+                if sca_i in out.columns and f"sigma_v2010_{band}" in out.columns:
+                    empty_exprs.append(pl.lit(None, dtype=pl.Float64).alias(f"ssa_v2010_{band}"))
+            if {"sigma_b1999_blue", "sigma_b1999_red"}.issubset(out.columns):
+                empty_exprs.append(pl.lit(None, dtype=pl.Float64).alias("aae_b1999_467_660"))
+            if {"sigma_v2010_blue", "sigma_v2010_red"}.issubset(out.columns):
+                empty_exprs.append(pl.lit(None, dtype=pl.Float64).alias("aae_v2010_467_660"))
+        return out.with_columns(empty_exprs) if empty_exprs else out
+
+    def _masked_finite(col: str, mask_col: str) -> pl.Expr:
+        v = pl.col(col).cast(pl.Float64).fill_nan(None)
+        return pl.when(pl.col(mask_col).fill_null(False) & v.is_finite()).then(v).otherwise(None)
+
+    pool_exprs: list[pl.Expr] = []
+    if has_nsc_pair:
+        pool_exprs.extend([
+            _masked_finite("sigma_b1999_nsc_blue", "flag_clean_psap").alias("_24h_in_psap_nsc_blue"),
+            _masked_finite("sigma_b1999_nsc_red", "flag_clean_psap").alias("_24h_in_psap_nsc_red"),
+        ])
+    if has_sae_pair:
+        assert sca450_col is not None and sca635_col is not None
+        pool_exprs.extend([
+            _masked_finite(sca450_col, "flag_clean_nephe").alias("_24h_in_nephe_sca_450"),
+            _masked_finite(sca635_col, "flag_clean_nephe").alias("_24h_in_nephe_sca_635"),
+        ])
+    if has_nephe_ctx:
+        for band, wl in bands_wl:
+            sca_i = f"sca_{wl}_interp"
+            if sca_i in out.columns:
+                pool_exprs.append(_masked_finite(sca_i, "flag_clean_joint").alias(f"_24h_in_joint_sca_{band}"))
+            if f"sigma_b1999_{band}" in out.columns:
+                pool_exprs.append(_masked_finite(f"sigma_b1999_{band}", "flag_clean_joint").alias(f"_24h_in_joint_b1999_{band}"))
+            if f"sigma_v2010_{band}" in out.columns:
+                pool_exprs.append(_masked_finite(f"sigma_v2010_{band}", "flag_clean_joint").alias(f"_24h_in_joint_v2010_{band}"))
+
+    if not pool_exprs:
+        return out
+
+    temp_cols = [e.meta.output_name() for e in pool_exprs]
+    work = out.with_columns([pl.col("timestamp").dt.truncate("1h").alias("_hr_ts"), *pool_exprs])
+    hourly_src = (
+        work.select(["_hr_ts", *temp_cols])
+        .group_by("_hr_ts")
+        .agg([pl.col(c).mean() for c in temp_cols])
+        .sort("_hr_ts")
+    )
+
+    ts_dtype = out.schema["timestamp"]
+    time_unit = ts_dtype.time_unit if isinstance(ts_dtype, pl.Datetime) else "us"
+    time_zone = ts_dtype.time_zone if isinstance(ts_dtype, pl.Datetime) else None
+    t_min = hourly_src["_hr_ts"].min()
+    t_max = hourly_src["_hr_ts"].max()
+    # Pad tail +11h so rolling_mean(24, min_samples=12).shift(-11) matches [t-12h, t+11h] at right edge.
+    grid = pl.DataFrame({
+        "_hr_ts": pl.datetime_range(
+            t_min,
+            t_max + timedelta(hours=11),
+            interval="1h",
+            time_unit=time_unit,
+            time_zone=time_zone,
+            eager=True,
+        )
+    })
+    grid = grid.join(hourly_src, on="_hr_ts", how="left").sort("_hr_ts").with_columns([
+        pl.col(c).rolling_mean(window_size=24, min_samples=12).shift(-11).alias(c)
+        for c in temp_cols
+    ])
+
+    joined = work.select(["timestamp", "_hr_ts"] + [c for c in out.columns if c != "timestamp"]).join(
+        grid, on="_hr_ts", how="left"
+    )
+
+    def _ang(ca: str, wla: float, cb: str, wlb: float, mask: str) -> pl.Expr:
+        va, vb = pl.col(ca), pl.col(cb)
+        ln_r = math.log(float(wla) / float(wlb))
+        ok = pl.col(mask).fill_null(False) & va.is_finite() & vb.is_finite() & (va > 0.0) & (vb > 0.0)
+        return pl.when(ok).then(-(va / vb).log() / ln_r).otherwise(None).cast(pl.Float64)
+
+    def _ssa(cs: str, ca: str, mask: str) -> pl.Expr:
+        vs, va = pl.col(cs), pl.col(ca)
+        ok = pl.col(mask).fill_null(False) & vs.is_finite() & va.is_finite() & (vs > 0.0) & ((vs + va) > 0.0)
+        return pl.when(ok).then(vs / (vs + va)).otherwise(None).cast(pl.Float64)
+
+    aop_exprs: list[pl.Expr] = []
+    if has_nsc_pair:
+        aop_exprs.append(
+            _ang("_24h_in_psap_nsc_blue", 467.0, "_24h_in_psap_nsc_red", 660.0, "flag_clean_psap").alias("aae_b1999_nsc_467_660")
+        )
+    if has_sae_pair:
+        aop_exprs.append(
+            _ang("_24h_in_nephe_sca_450", 450.0, "_24h_in_nephe_sca_635", 635.0, "flag_clean_nephe").alias("sae_450_635")
+        )
+    if has_nephe_ctx:
+        for band, _wl in bands_wl:
+            if f"_24h_in_joint_sca_{band}" in temp_cols and f"_24h_in_joint_b1999_{band}" in temp_cols:
+                aop_exprs.append(
+                    _ssa(f"_24h_in_joint_sca_{band}", f"_24h_in_joint_b1999_{band}", "flag_clean_joint").alias(f"ssa_b1999_{band}")
+                )
+            if f"_24h_in_joint_sca_{band}" in temp_cols and f"_24h_in_joint_v2010_{band}" in temp_cols:
+                aop_exprs.append(
+                    _ssa(f"_24h_in_joint_sca_{band}", f"_24h_in_joint_v2010_{band}", "flag_clean_joint").alias(f"ssa_v2010_{band}")
+                )
+        if {"_24h_in_joint_b1999_blue", "_24h_in_joint_b1999_red"}.issubset(temp_cols):
+            aop_exprs.append(
+                _ang("_24h_in_joint_b1999_blue", 467.0, "_24h_in_joint_b1999_red", 660.0, "flag_clean_joint").alias("aae_b1999_467_660")
+            )
+        if {"_24h_in_joint_v2010_blue", "_24h_in_joint_v2010_red"}.issubset(temp_cols):
+            aop_exprs.append(
+                _ang("_24h_in_joint_v2010_blue", 467.0, "_24h_in_joint_v2010_red", 660.0, "flag_clean_joint").alias("aae_v2010_467_660")
+            )
+
+    res = joined.with_columns(aop_exprs) if aop_exprs else joined
+    return res.drop([c for c in ("_hr_ts", *temp_cols) if c in res.columns])
+
+
 def _select_canonical_l2_columns(
     df: pl.DataFrame,
     cfg: ScreeningConfig,
@@ -630,8 +782,6 @@ def process_l1_5_to_l2(
         L2 DataFrame with boolean screening flags, optional ``qc_flags_hex``,
         and canonical column ordering when ``compact_output=True``.
     """
-    from .absorption import compute_angstrom_exponents
-
     cfg = config or ScreeningConfig()
     df = df_l1_5.sort("timestamp")
     has_nephe_ctx = _has_nephe_context(df, cfg)
@@ -643,12 +793,6 @@ def process_l1_5_to_l2(
         flow_fallback = [pl.col(c).cast(pl.Float64) for c in ("q_corrected", "flow_lpm") if c in df.columns]
         if flow_fallback:
             df = df.with_columns(pl.coalesce(flow_fallback).alias("flow_lpm_q_corrected"))
-
-    if (
-        "aae_b1999_nsc_467_660" not in df.columns
-        and {"sigma_b1999_nsc_blue", "sigma_b1999_nsc_red"}.issubset(df.columns)
-    ):
-        df = compute_angstrom_exponents(df)
 
     if df.is_empty():
         additions = {
@@ -685,6 +829,7 @@ def process_l1_5_to_l2(
         missing = {name: dtype for name, dtype in additions.items() if name not in df.columns}
         if missing:
             df = df.with_columns([pl.Series(name, [], dtype=dtype) for name, dtype in missing.items()])
+        df = _compute_24h_intensive_aops(df, has_nephe_ctx=has_nephe_ctx)
         if cfg.pack_flags_hex:
             df = encode_flags_hex(df, flag_cols=CANONICAL_FLAG_BITS, out_col="qc_flags_hex", drop_bool_cols=cfg.drop_packed_flags)
         if cfg.compact_output:
@@ -938,6 +1083,18 @@ def process_l1_5_to_l2(
     df = df.with_columns(out_cols)
     if has_nephe_ctx:
         df = df.with_columns((pl.col("flag_clean_psap") & pl.col("flag_clean_nephe")).alias("flag_clean_joint"))
+        # Null downstream joint absorption where BSC shutter-stick invalidated Nephe while keeping sca/bsc intact.
+        bsc_mask_exprs = [
+            pl.when(pl.col("flag_bsc_gt_sca")).then(None).otherwise(pl.col(col)).alias(col)
+            for prefix in ("sigma_b1999", "sigma_v2010")
+            for band in ("blue", "green", "red")
+            if (col := f"{prefix}_{band}") in df.columns
+        ]
+        if bsc_mask_exprs:
+            df = df.with_columns(bsc_mask_exprs)
+
+    # Derive all intensive AOPs strictly AFTER flag_clean_* and flag_bsc_gt_sca masking.
+    df = _compute_24h_intensive_aops(df, has_nephe_ctx=has_nephe_ctx)
 
     if cfg.pack_flags_hex:
         df = encode_flags_hex(

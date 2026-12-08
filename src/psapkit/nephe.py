@@ -146,23 +146,29 @@ class NepheConfig:
     backscatter_corr : {'muller2011', 'unity'}, optional
         Backscatter truncation mode (Table 3a factors or unity).
     sae_clamp : tuple of (float, float), optional
-        Clamp range ``(min_sae, max_sae)`` for effective L2 SAE.
+        Clamp range ``(min_sae, max_sae)`` for effective truncation SAE
+        (default ``(-1.0, 3.0)``).
     min_sca_for_sae : float, optional
-        Minimum scattering coefficient (Mm^-1) for valid pairwise SAE/BSF.
+        Minimum scattering coefficient (Mm^-1) for valid raw truncation SAE
+        (default ``0.1`` Mm^-1).
     sae_fallback_window_hours : int, optional
         Centered rolling fallback window width (h) for missing SAE pairs.
     default_sae : float, optional
         Ultimate fallback SAE when rolling windows lack valid scattering.
     min_hourly_ambient_samples : int, optional
         Minimum valid ambient samples required per hourly L2 average.
-    post_l2_min_limit : float, optional
-        Physical lower limit (Mm^-1) below which L2 values are masked to null.
+    post_l2_min_limit : float or None, optional
+        Physical lower limit (Mm^-1) below which L2 values are masked to null
+        (default ``-5.0`` Mm^-1; set ``None`` to disable).
     bsc_gt_sca_tolerance : float, optional
         Tolerance (Mm^-1) above ``SCA`` before ``flag_bsc_gt_sca`` masks ``BSC``.
     rh_flag_threshold : float, optional
         Sample relative humidity cutoff (%) raising ``QC_L2_HIGH_RH`` (640).
     rayleigh_leak_sae_threshold : float, optional
         Raw SAE threshold flagging suspect Rayleigh/CO2 leak hours.
+    min_sca_for_rayleigh_leak : float, optional
+        Minimum scattering coefficient (Mm^-1) required on both pair channels
+        before ``rayleigh_leak_sae_threshold`` triggers (default ``1.0`` Mm^-1).
     """
 
     # Zero Check & L1 parameters
@@ -210,15 +216,16 @@ class NepheConfig:
     # L2 Truncation & Screening parameters (Muller et al. 2011, no_cut Tables 3a & 3b)
     truncation_mode: str = "no_cut"
     backscatter_corr: str = "muller2011"
-    sae_clamp: tuple[float, float] = (0.0, 2.0)
-    min_sca_for_sae: float = 1.0
+    sae_clamp: tuple[float, float] = (-1.0, 3.0)
+    min_sca_for_sae: float = 0.1
     sae_fallback_window_hours: int = 168
     default_sae: float = 1.3
     min_hourly_ambient_samples: int = 300
-    post_l2_min_limit: float = -1.0
+    post_l2_min_limit: float | None = -5.0
     bsc_gt_sca_tolerance: float = 0.5
     rh_flag_threshold: float = 40.0
     rayleigh_leak_sae_threshold: float = 3.2
+    min_sca_for_rayleigh_leak: float = 1.0
 
     def __post_init__(self) -> None:
         if self.purge_sec < 0 or self.tail_trim_sec < 0:
@@ -245,8 +252,8 @@ class NepheConfig:
             raise ValueError("sae_clamp must be a (low, high) pair with low <= high")
         if self.sae_fallback_window_hours < 1 or self.min_hourly_ambient_samples < 1:
             raise ValueError("sae_fallback_window_hours and min_hourly_ambient_samples must be at least 1")
-        if self.bsc_gt_sca_tolerance < 0:
-            raise ValueError("bsc_gt_sca_tolerance must be non-negative")
+        if self.bsc_gt_sca_tolerance < 0 or self.min_sca_for_rayleigh_leak < 0:
+            raise ValueError("bsc_gt_sca_tolerance and min_sca_for_rayleigh_leak must be non-negative")
         if self.span_step_threshold <= 0 or self.span_step_threshold_bsc <= 0:
             raise ValueError("span_step_threshold and span_step_threshold_bsc must be positive")
         if self.span_min_side_samples < 1 or self.span_max_gap_days <= 0:
@@ -1706,15 +1713,25 @@ def process_aurora_l0_to_l1(
     )
 
 
-def _sae_pair_expr(w1: int, w2: int, sca1_col: str, sca2_col: str, min_sca: float) -> pl.Expr:
+def _sae_pair_expr(
+    w1: int,
+    w2: int,
+    sca1_col: str,
+    sca2_col: str,
+    min_sca: float,
+    *,
+    strict_positive: bool = False,
+) -> pl.Expr:
     ln_ratio = math.log(w1 / w2)
+    sca1_ok = (pl.col(sca1_col) > min_sca) if strict_positive else (pl.col(sca1_col) >= min_sca)
+    sca2_ok = (pl.col(sca2_col) > min_sca) if strict_positive else (pl.col(sca2_col) >= min_sca)
     valid = (
         pl.col(sca1_col).is_not_null()
         & pl.col(sca2_col).is_not_null()
         & pl.col(sca1_col).is_finite()
         & pl.col(sca2_col).is_finite()
-        & (pl.col(sca1_col) >= min_sca)
-        & (pl.col(sca2_col) >= min_sca)
+        & sca1_ok
+        & sca2_ok
     )
     return pl.when(valid).then(-((pl.col(sca1_col) / pl.col(sca2_col)).log()) / ln_ratio).otherwise(None).cast(pl.Float64)
 
@@ -1735,7 +1752,8 @@ def process_aurora_l1_to_l2(
     - Hierarchical SAE fallback clamped to ``config.sae_clamp`` to evaluate
       ``C_ts = max(1.0, a + b * sae_eff)`` and constant ``C_bs`` factors.
     - Lower physical bound masking (``post_l2_min_limit``), shutter-stick
-      ``flag_bsc_gt_sca`` masking, derived ``SAE_L2_*``, ``BSF_*``,
+      ``flag_bsc_gt_sca`` tagging (preserving ``BSC*_L2`` while masking
+      ``BSF_*`` and ``g_*``), derived ``SAE_L2_*``, ``BSF_*``,
       asymmetry parameter ``g_*``, and integer ``l2_qc_flag``.
 
     Parameters
@@ -1807,12 +1825,19 @@ def process_aurora_l1_to_l2(
         ]
     )
 
-    # Rayleigh / CO2 leak anomaly diagnostic
+    # Rayleigh / CO2 leak anomaly diagnostic: guard at high scattering (>= min_sca_for_rayleigh_leak)
+    # so low-signal background noise below 1.0 Mm^-1 never false-triggers Rayleigh leak flagging.
+    leak_min_sca = float(cfg.min_sca_for_rayleigh_leak)
+    leak_450_525 = (
+        pl.col("_cov_ok")
+        & (_sae_pair_expr(450, 525, "SCA450_mean", "SCA525_mean", leak_min_sca) > cfg.rayleigh_leak_sae_threshold)
+    )
+    leak_525_635 = (
+        pl.col("_cov_ok")
+        & (_sae_pair_expr(525, 635, "SCA525_mean", "SCA635_mean", leak_min_sca) > cfg.rayleigh_leak_sae_threshold)
+    )
     df = df.with_columns(
-        (
-            (pl.col("sae_raw_450_525") > cfg.rayleigh_leak_sae_threshold)
-            | (pl.col("sae_raw_525_635") > cfg.rayleigh_leak_sae_threshold)
-        )
+        (leak_450_525 | leak_525_635)
         .fill_null(False)
         .alias("is_rayleigh_leak_suspect")
     )
@@ -1853,7 +1878,11 @@ def process_aurora_l1_to_l2(
     df = df.with_columns([roll_df["_roll_450"], roll_df["_roll_525"], roll_df["_roll_635"]])
 
     # Direct raw SAE (including direct leak hours themselves before clamping) & hierarchical fallbacks
-    sca635_missing = pl.col("SCA635_mean").is_null() | (~pl.col("SCA635_mean").is_finite())
+    sca635_missing = (
+        pl.col("SCA635_mean").is_null()
+        | (~pl.col("SCA635_mean").is_finite())
+        | (pl.col("SCA635_mean") < cfg.min_sca_for_sae)
+    )
     fallback_450_525_525 = pl.when(sca635_missing & (~pl.col("is_rayleigh_leak_suspect"))).then(pl.col("sae_raw_450_525")).otherwise(None)
     fallback_450_525_635 = pl.when(sca635_missing & (~pl.col("is_rayleigh_leak_suspect"))).then(pl.col("sae_raw_450_525")).otherwise(None)
 
@@ -1942,33 +1971,36 @@ def process_aurora_l1_to_l2(
     df = df.with_columns(l2_raw_exprs)
 
     # Lower physical bound screening: null below post_l2_min_limit and mark flag 999
-    l2_val_cols = [f"SCA{wl}_L2" for wl in (635, 525, 450)] + [f"BSC{wl}_L2" for wl in (635, 525, 450)]
-    below_min_expr = pl.any_horizontal(
-        [pl.col(c).is_not_null() & (pl.col(c) < cfg.post_l2_min_limit) for c in l2_val_cols]
-    )
-    df = df.with_columns(below_min_expr.alias("_below_min"))
+    if cfg.post_l2_min_limit is not None:
+        l2_val_cols = [f"SCA{wl}_L2" for wl in (635, 525, 450)] + [f"BSC{wl}_L2" for wl in (635, 525, 450)]
+        below_min_expr = pl.any_horizontal(
+            [pl.col(c).is_not_null() & (pl.col(c) < cfg.post_l2_min_limit) for c in l2_val_cols]
+        )
+        df = df.with_columns(below_min_expr.alias("_below_min"))
 
-    mask_oob_exprs: list[pl.Expr] = []
-    for wl in (635, 525, 450):
-        for prefix in ("SCA", "BSC"):
-            vc = f"{prefix}{wl}_L2"
-            mask_oob_exprs.append(
-                pl.when(pl.col(vc).is_not_null() & (pl.col(vc) >= cfg.post_l2_min_limit))
-                .then(pl.col(vc))
-                .otherwise(None)
-                .alias(vc)
-            )
-            sc = f"{vc}_std"
-            if sc in df.columns:
+        mask_oob_exprs: list[pl.Expr] = []
+        for wl in (635, 525, 450):
+            for prefix in ("SCA", "BSC"):
+                vc = f"{prefix}{wl}_L2"
                 mask_oob_exprs.append(
                     pl.when(pl.col(vc).is_not_null() & (pl.col(vc) >= cfg.post_l2_min_limit))
-                    .then(pl.col(sc))
+                    .then(pl.col(vc))
                     .otherwise(None)
-                    .alias(sc)
+                    .alias(vc)
                 )
-    df = df.with_columns(mask_oob_exprs)
+                sc = f"{vc}_std"
+                if sc in df.columns:
+                    mask_oob_exprs.append(
+                        pl.when(pl.col(vc).is_not_null() & (pl.col(vc) >= cfg.post_l2_min_limit))
+                        .then(pl.col(sc))
+                        .otherwise(None)
+                        .alias(sc)
+                    )
+        df = df.with_columns(mask_oob_exprs)
+    else:
+        df = df.with_columns(pl.lit(False).alias("_below_min"))
 
-    # Deterministic L2 Backscatter Shutter-Stick QC: mask BSC/BSF/g while keeping healthy SCA intact
+    # Deterministic L2 Backscatter Shutter-Stick QC: preserve BSC*_L2 for audit while masking BSF/g
     tol = float(cfg.bsc_gt_sca_tolerance)
     bsc_gt_sca_expr = pl.any_horizontal(
         [
@@ -1980,25 +2012,12 @@ def process_aurora_l1_to_l2(
     ).fill_null(False)
     df = df.with_columns(bsc_gt_sca_expr.alias("flag_bsc_gt_sca"))
 
-    mask_bsc_exprs: list[pl.Expr] = []
-    for wl in (635, 525, 450):
-        vc = f"BSC{wl}_L2"
-        mask_bsc_exprs.append(
-            pl.when(pl.col("flag_bsc_gt_sca")).then(None).otherwise(pl.col(vc)).alias(vc)
-        )
-        sc = f"{vc}_std"
-        if sc in df.columns:
-            mask_bsc_exprs.append(
-                pl.when(pl.col("flag_bsc_gt_sca")).then(None).otherwise(pl.col(sc)).alias(sc)
-            )
-    df = df.with_columns(mask_bsc_exprs)
-
-    # Derived L2 SAE, BSF, and Asymmetry Parameter g (Andrews et al. 2006 / Marshall et al. 1995)
+    # Derived L2 SAE (> 0.0 unclipped), unclipped BSF (SCA > 0.0, ~flag_bsc_gt_sca), and g (0 <= BSF <= 0.6)
     df = df.with_columns(
         [
-            _sae_pair_expr(450, 525, "SCA450_L2", "SCA525_L2", cfg.min_sca_for_sae).alias("SAE_L2_450_525"),
-            _sae_pair_expr(450, 635, "SCA450_L2", "SCA635_L2", cfg.min_sca_for_sae).alias("SAE_L2_450_635"),
-            _sae_pair_expr(525, 635, "SCA525_L2", "SCA635_L2", cfg.min_sca_for_sae).alias("SAE_L2_525_635"),
+            _sae_pair_expr(450, 525, "SCA450_L2", "SCA525_L2", 0.0, strict_positive=True).alias("SAE_L2_450_525"),
+            _sae_pair_expr(450, 635, "SCA450_L2", "SCA635_L2", 0.0, strict_positive=True).alias("SAE_L2_450_635"),
+            _sae_pair_expr(525, 635, "SCA525_L2", "SCA635_L2", 0.0, strict_positive=True).alias("SAE_L2_525_635"),
         ]
     )
 
@@ -2006,21 +2025,24 @@ def process_aurora_l1_to_l2(
     for wl in (635, 525, 450):
         raw_b = pl.col(f"BSC{wl}_L2") / pl.col(f"SCA{wl}_L2")
         b_ok = (
-            pl.col(f"SCA{wl}_L2").is_not_null()
+            (~pl.col("flag_bsc_gt_sca"))
+            & pl.col(f"SCA{wl}_L2").is_not_null()
             & pl.col(f"BSC{wl}_L2").is_not_null()
-            & (pl.col(f"SCA{wl}_L2") >= cfg.min_sca_for_sae)
-            & raw_b.is_between(0.0, 0.6, closed="both")
+            & pl.col(f"SCA{wl}_L2").is_finite()
+            & pl.col(f"BSC{wl}_L2").is_finite()
+            & (pl.col(f"SCA{wl}_L2") > 0.0)
         )
         bsf_exprs.append(pl.when(b_ok).then(raw_b).otherwise(None).cast(pl.Float64).alias(f"BSF_{wl}"))
     df = df.with_columns(bsf_exprs)
 
     g_exprs: list[pl.Expr] = []
-    # Andrews et al. (2006) cubic fit relating hemispheric BSF to asymmetry g.
+    # Andrews et al. (2006) cubic fit relating hemispheric BSF to asymmetry g (defined on [0.0, 0.6]).
     for wl in (635, 525, 450):
         b = pl.col(f"BSF_{wl}")
+        g_ok = b.is_not_null() & b.is_finite() & b.is_between(0.0, 0.6, closed="both")
         g_val = -7.143889 * (b ** 3) + 7.464439 * (b ** 2) - 3.96356 * b + 0.9893
         g_exprs.append(
-            pl.when(b.is_not_null()).then(g_val).otherwise(None).cast(pl.Float64).alias(f"g_{wl}")
+            pl.when(g_ok).then(g_val).otherwise(None).cast(pl.Float64).alias(f"g_{wl}")
         )
     df = df.with_columns(g_exprs)
 

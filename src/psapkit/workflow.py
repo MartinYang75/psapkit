@@ -16,7 +16,6 @@ from .absorption import (
     AbsorptionConfig,
     apply_bond1999_correction,
     apply_virkkula2010_correction,
-    compute_angstrom_exponents,
     interpolate_scattering_to_psap,
 )
 from .calibration import FlowCalibrationConfig, process_l1_to_l1_5
@@ -87,7 +86,7 @@ def build_integrated_hourly_dataset(
     meteo_df: pl.DataFrame | None = None,
     absorption_config: AbsorptionConfig | None = None,
     screening_config: ScreeningConfig | None = None,
-    clamp_sae: tuple[float, float] = (0.0, 2.0),
+    clamp_sae: tuple[float, float] = (-1.0, 3.0),
     default_sae: float = 1.3,
     output_path: str | Path | None = None,
 ) -> pl.DataFrame:
@@ -165,7 +164,6 @@ def build_integrated_hourly_dataset(
     df = interpolate_scattering_to_psap(df, clamp_sae=clamp_sae, default_sae=default_sae)
     df = apply_bond1999_correction(df, config=abs_cfg)
     df = apply_virkkula2010_correction(df, config=abs_cfg)
-    df = compute_angstrom_exponents(df)
 
     meteo_aligned = _normalize_timestamp(meteo_df, df.schema["timestamp"]) if meteo_df is not None else None
     df = process_l1_5_to_l2(df, meteo_df=meteo_aligned, config=scr_cfg)
