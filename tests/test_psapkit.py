@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from io import StringIO
+import math
 from pathlib import Path
 
 import polars as pl
@@ -271,34 +272,66 @@ def test_default_spot_area_dome_c_preset_and_hourly_default():
 
 
 def test_interpolate_scattering_preserves_original_wavelengths():
+    # Row 0: normal 3-band L2 -> 450 uses (450,525), 525 & 635 use (525,635)
+    # Row 1: negative (450,525) SAE (~ -0.906) and extreme (525,635) SAE (~ 9.20) test clamp_sae
+    # Row 2: negative sca_450 falls back to default_sae=1.3 while preserving negative noise
+    # Row 3: negative sca_525 -> 525 & 635 fall back to pairwise(450,635), 450 uses pairwise(450,635)
+    # Row 4: negative sca_635 -> 525 falls back to pairwise(450,525), 635 preserves negative with default_sae
+    # Decoy pre-truncation / pre-computed SAE columns must be completely ignored.
     df = pl.DataFrame({
-        "timestamp": [datetime(2020, 1, 1), datetime(2020, 1, 1, 1), datetime(2020, 1, 1, 2)],
-        "SCA450_L2": [10.0, 20.0, -0.5],
-        "SCA525_L2": [8.0, 16.0, 5.0],
-        "SCA635_L2": [6.0, 12.0, 3.0],
-        "BSC450_L2": [1.2, 2.4, 0.1],
-        "BSC525_L2": [1.0, 2.0, 0.5],
-        "BSC635_L2": [0.8, 1.6, 0.3],
-        "sae_eff_450": [1.2, -0.5, None],
-        "sae_eff_525": [1.4, 4.0, None],
-        "sae_eff_635": [1.5, None, None],
+        "timestamp": [datetime(2020, 1, 1, h) for h in range(5)],
+        "SCA450_L2": [10.0, 10.0, -0.5, 10.0, 10.0],
+        "SCA525_L2": [8.0, 11.5, 5.0, -0.2, 8.0],
+        "SCA635_L2": [6.0, 2.0, 4.0, 6.0, -0.1],
+        "BSC450_L2": [1.2, 2.4, 0.1, 1.0, 1.0],
+        "BSC525_L2": [1.0, 2.0, 0.5, 0.2, 0.8],
+        "BSC635_L2": [0.8, 1.6, 0.3, 0.6, 0.1],
+        "sae_eff_450": [99.0, 99.0, 99.0, 99.0, 99.0],
+        "sae_eff_525": [-50.0, -50.0, -50.0, -50.0, -50.0],
+        "sae_eff_635": [25.0, 25.0, 25.0, 25.0, 25.0],
+        "SAE_L2_450_635": [10.0] * 5,
+        "SAE": [10.0] * 5,
     })
     out = interpolate_scattering_to_psap(df, clamp_sae=(0.0, 2.0), default_sae=1.3)
     for col in ("sca_450", "sca_525", "sca_635", "bsc_450", "bsc_525", "bsc_635", "sca_467_interp", "sca_530_interp", "sca_660_interp"):
         assert col in out.columns
-    assert out["sca_467_interp"][0] == pytest.approx(10.0 * (467.0 / 450.0) ** (-1.2))
-    assert out["sca_530_interp"][0] == pytest.approx(8.0 * (530.0 / 525.0) ** (-1.4))
-    assert out["sca_660_interp"][0] == pytest.approx(6.0 * (660.0 / 635.0) ** (-1.5))
-    # Explicit clamp_sae=(0.0, 2.0) caps (-0.5, 4.0) to (0.0, 2.0)
-    assert out["sca_467_interp"][1] == pytest.approx(20.0)
-    assert out["sca_530_interp"][1] == pytest.approx(16.0 * (530.0 / 525.0) ** (-2.0))
-    # Negative sca_450 & null sae_eff_450 falls back to default_sae=1.3
-    assert out["sca_467_interp"][2] == pytest.approx(-0.5 * (467.0 / 450.0) ** (-1.3))
 
-    # Default clamp_sae=(-1.0, 3.0) preserves negative winter/coarse SAE (-0.5) and clamps 4.0 to 3.0
+    sae_450_525_r0 = -math.log(10.0 / 8.0) / math.log(450.0 / 525.0)
+    sae_525_635_r0 = -math.log(8.0 / 6.0) / math.log(525.0 / 635.0)
+    assert out["sca_467_interp"][0] == pytest.approx(10.0 * (467.0 / 450.0) ** (-sae_450_525_r0))
+    assert out["sca_530_interp"][0] == pytest.approx(8.0 * (530.0 / 525.0) ** (-sae_525_635_r0))
+    assert out["sca_660_interp"][0] == pytest.approx(6.0 * (660.0 / 635.0) ** (-sae_525_635_r0))
+
+    # Row 1: explicit clamp_sae=(0.0, 2.0) clamps negative (450,525) to 0.0 and high (525,635) to 2.0
+    assert out["sca_467_interp"][1] == pytest.approx(10.0)
+    assert out["sca_530_interp"][1] == pytest.approx(11.5 * (530.0 / 525.0) ** (-2.0))
+    assert out["sca_660_interp"][1] == pytest.approx(2.0 * (660.0 / 635.0) ** (-2.0))
+
+    # Row 2: negative sca_450 ignores decoy sae_eff_450=99 and falls back to default_sae=1.3
+    sae_525_635_r2 = -math.log(5.0 / 4.0) / math.log(525.0 / 635.0)
+    assert out["sca_467_interp"][2] == pytest.approx(-0.5 * (467.0 / 450.0) ** (-1.3))
+    assert out["sca_530_interp"][2] == pytest.approx(5.0 * (530.0 / 525.0) ** (-sae_525_635_r2))
+
+    # Row 3: sca_525 <= 0 -> 450, 525, 635 all fall back to pairwise(450, 635)
+    sae_450_635_r3 = -math.log(10.0 / 6.0) / math.log(450.0 / 635.0)
+    assert out["sca_467_interp"][3] == pytest.approx(10.0 * (467.0 / 450.0) ** (-sae_450_635_r3))
+    assert out["sca_530_interp"][3] == pytest.approx(-0.2 * (530.0 / 525.0) ** (-sae_450_635_r3))
+    assert out["sca_660_interp"][3] == pytest.approx(6.0 * (660.0 / 635.0) ** (-sae_450_635_r3))
+
+    # Row 4: sca_635 <= 0 -> 525 falls back to pairwise(450, 525), 635 falls back to default_sae=1.3
+    assert out["sca_530_interp"][4] == pytest.approx(8.0 * (530.0 / 525.0) ** (-sae_450_525_r0))
+    assert out["sca_660_interp"][4] == pytest.approx(-0.1 * (660.0 / 635.0) ** (-1.3))
+
+    # Default clamp_sae=(-1.0, 3.0) preserves negative (450,525) SAE and clamps high (525,635) to 3.0
     out_default = interpolate_scattering_to_psap(df)
-    assert out_default["sca_467_interp"][1] == pytest.approx(20.0 * (467.0 / 450.0) ** (0.5))
-    assert out_default["sca_530_interp"][1] == pytest.approx(16.0 * (530.0 / 525.0) ** (-3.0))
+    sae_450_525_r1 = -math.log(10.0 / 11.5) / math.log(450.0 / 525.0)
+    assert out_default["sca_467_interp"][1] == pytest.approx(10.0 * (467.0 / 450.0) ** (-sae_450_525_r1))
+    assert out_default["sca_530_interp"][1] == pytest.approx(11.5 * (530.0 / 525.0) ** (-3.0))
+
+    # Dropping decoy SAE columns produces bit-for-bit identical results
+    out_no_decoy = interpolate_scattering_to_psap(df.drop(["sae_eff_450", "sae_eff_525", "sae_eff_635", "SAE_L2_450_635", "SAE"]))
+    for c in ("sca_467_interp", "sca_530_interp", "sca_660_interp"):
+        assert out_no_decoy[c].to_list() == pytest.approx(out_default[c].to_list())
 
 
 def test_bond1999_with_and_without_scattering():
@@ -945,9 +978,11 @@ def test_24h_centered_intensive_aops_and_bsc_gt_sca_blocking():
     expected_aae_nsc_12 = -math.log(b_nsc_mean_12 / r_nsc_mean_12) / math.log(467.0 / 660.0)
     assert out_int["aae_b1999_nsc_467_660"][12] == pytest.approx(expected_aae_nsc_12, abs=1e-9)
 
-    # Joint 24h mean at hour 12 also excludes hour 14 (flag_bsc_gt_sca=True)
+    # Joint 24h mean at hour 12 also excludes hour 14 (flag_bsc_gt_sca=True);
+    # 525->530 interpolation uses pairwise L2 SAE(525, 635) and ignores sae_eff_525=1.5.
     clean_joint_0_23 = [i for i in range(24) if i not in (5, 10, 14)]
-    sca530_12 = 0.8 * (530.0 / 525.0) ** (-1.5)
+    sae_525_635 = -math.log(0.8 / 0.5) / math.log(525.0 / 635.0)
+    sca530_12 = 0.8 * (530.0 / 525.0) ** (-sae_525_635)
     sig_g_12 = sum(out_int["sigma_v2010_green"][i] for i in clean_joint_0_23) / len(clean_joint_0_23)
     assert out_int["ssa_v2010_green"][12] == pytest.approx(sca530_12 / (sca530_12 + sig_g_12), abs=1e-9)
 
@@ -1009,3 +1044,117 @@ def test_default_tr_screening_excludes_low_transmittance():
     )
     assert out_opt_out["flag_tr_low"].to_list() == [False, True, False, True]
     assert out_opt_out["flag_clean_psap"].to_list() == [True, True, True, True]
+
+
+def test_clean_nephe_excludes_psap_ambient_spikes_and_transients():
+    # Verify flag_clean_nephe excludes PSAP ambient pollution indicators
+    # (flag_spike_10m, flag_rapid_transient) without blocking pure-Aurora
+    # hours (PSAP missing) or PSAP-only instrument conditions (Tr < 0.70, low flow).
+    n = 48
+    t0 = datetime(2020, 3, 1, 0)
+    all_hours = [t0 + timedelta(hours=i) for i in range(n)]
+    k_b = 1.0227 + 1.5557 * 0.90
+
+    # Hours 0..29 have PSAP + Aurora; hours 30..47 are Aurora-only (PSAP missing)
+    s0_green = [0.01 * k_b if i < 30 else None for i in range(n)]
+    s0_blue = [0.015 * k_b if i < 30 else None for i in range(n)]
+    s0_red = [0.006 * k_b if i < 30 else None for i in range(n)]
+    s0_green[16] = 1.5 * k_b  # abrupt local plume triggering flag_rapid_transient
+    s0_blue[16] = 2.0 * k_b
+    s0_red[16] = 1.0 * k_b
+
+    spike_10m = [False if i < 30 else None for i in range(n)]
+    spike_10m[8] = True  # 10-min sub-hourly ambient spike
+
+    tr_b = [0.90 if i < 30 else None for i in range(n)]
+    tr_g = [0.90 if i < 30 else None for i in range(n)]
+    tr_r = [0.90 if i < 30 else None for i in range(n)]
+    tr_b[20] = 0.60  # PSAP-only Tr < 0.70
+
+    flow = [1.0 if i < 30 else None for i in range(n)]
+    flow[21] = 0.2  # PSAP-only low flow
+
+    sca_450 = [1.0] * n
+    sca_525 = [0.8] * n
+    sca_635 = [0.6] * n
+    # Huge plumes co-occurring with PSAP spike_10m (hr 8) and rapid_transient (hr 16)
+    sca_450[8], sca_525[8], sca_635[8] = 500.0, 400.0, 50.0
+    sca_450[16], sca_525[16], sca_635[16] = 800.0, 600.0, 100.0
+
+    psap_df = pl.DataFrame({
+        "timestamp": all_hours,
+        "spot_id": [1 if i < 30 else None for i in range(n)],
+        "flow_lpm": flow,
+        "flow_lpm_q_corrected": flow,
+        "spike_10m": spike_10m,
+        "tr_recomputed_blue": tr_b,
+        "tr_recomputed_green": tr_g,
+        "tr_recomputed_red": tr_r,
+        "sigma_0_blue": s0_blue,
+        "sigma_0_green": s0_green,
+        "sigma_0_red": s0_red,
+        "sigma_0_blue_q_corrected": s0_blue,
+        "sigma_0_green_q_corrected": s0_green,
+        "sigma_0_red_q_corrected": s0_red,
+        "sigma_b1999_nsc_blue": [v / k_b if v is not None else None for v in s0_blue],
+        "sigma_b1999_nsc_green": [v / k_b if v is not None else None for v in s0_green],
+        "sigma_b1999_nsc_red": [v / k_b if v is not None else None for v in s0_red],
+    })
+    nephe_df = pl.DataFrame({
+        "date_time": all_hours,
+        "SCA450_L2": sca_450,
+        "SCA525_L2": sca_525,
+        "SCA635_L2": sca_635,
+        "BSC450_L2": [0.12] * n,
+        "BSC525_L2": [0.10] * n,
+        "BSC635_L2": [0.08] * n,
+        "RH_mean": [10.0] * n,
+        "n_zero_rows": [0] * n,
+        "n_span_rows": [0] * n,
+        "l2_qc_flag": [0] * n,
+        "flag_bsc_gt_sca": [False] * n,
+        "is_rayleigh_leak_suspect": [False] * n,
+    })
+    meteo_df = pl.DataFrame({
+        "timestamp": all_hours,
+        "ws": [5.0] * n,
+        "wd": [200.0] * n,
+        "temp": [-30.0] * n,
+        "pressure": [650.0] * n,
+        "has_wd_contam_1m": [False] * n,
+    })
+
+    out = build_integrated_hourly_dataset(
+        psap_df,
+        nephe_df=nephe_df,
+        meteo_df=meteo_df,
+        screening_config=ScreeningConfig(enable_transient_screening=True),
+    )
+
+    # 1) spike_10m (hr 8) and rapid_transient (hr 16) exclude flag_clean_nephe and null sae_450_635
+    assert out["flag_spike_10m"][8] is True
+    assert out["flag_clean_nephe"][8] is False
+    assert out["sae_450_635"][8] is None
+
+    assert out["flag_rapid_transient"][16] is True
+    assert out["flag_clean_nephe"][16] is False
+    assert out["sae_450_635"][16] is None
+
+    # 2) Neighboring clean hours (e.g. hr 12 covering [0..23]) do NOT ingest hrs 8/16 into 24-h sae_450_635
+    expected_clean_sae = -math.log(1.0 / 0.6) / math.log(450.0 / 635.0)
+    assert out["flag_clean_nephe"][12] is True
+    assert out["sae_450_635"][12] == pytest.approx(expected_clean_sae, abs=1e-9)
+
+    # 3) PSAP-only instrument conditions (Tr < 0.70 at hr 20, low flow at hr 21) leave flag_clean_nephe True
+    assert out["flag_tr_low"][20] is True and out["flag_clean_psap"][20] is False
+    assert out["flag_clean_nephe"][20] is True
+    assert out["flag_low_flow"][21] is True and out["flag_clean_psap"][21] is False
+    assert out["flag_clean_nephe"][21] is True
+
+    # 4) PSAP-missing hours (30..47) retain flag_clean_nephe True and compute clean sae_450_635
+    for i in range(30, n):
+        assert out["flag_has_psap"][i] is False
+        assert out["flag_spike_10m"][i] is False
+        assert out["flag_rapid_transient"][i] is False
+        assert out["flag_clean_nephe"][i] is True
+    assert out["sae_450_635"][35] == pytest.approx(expected_clean_sae, abs=1e-9)

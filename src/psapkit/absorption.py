@@ -337,7 +337,13 @@ def interpolate_scattering_to_psap(
     Maps nephelometer scattering coefficients (450, 525, 635 nm in Mm^-1) onto
     PSAP nominal wavelengths (467, 530, 660 nm) via Angstrom power-law scaling
     ``sca_dst = sca_src * (dst_wl / src_wl) ** (-SAE)`` while preserving native
-    ``sca_*`` and ``bsc_*`` columns.
+    ``sca_*`` and ``bsc_*`` columns. Effective SAE is computed strictly on the
+    fly from truncation-corrected L2 ``sca_450/525/635`` values (ignoring any
+    pre-computed or pre-truncation SAE columns):
+
+    - ``450 -> 467 nm``: ``pairwise(450, 525)`` -> ``pairwise(450, 635)`` -> ``default_sae``
+    - ``525 -> 530 nm``: ``pairwise(525, 635)`` -> ``pairwise(450, 525)`` -> ``pairwise(450, 635)`` -> ``default_sae``
+    - ``635 -> 660 nm``: ``pairwise(525, 635)`` -> ``pairwise(450, 635)`` -> ``default_sae``
 
     Parameters
     ----------
@@ -366,10 +372,10 @@ def interpolate_scattering_to_psap(
     if normalize_exprs:
         out = out.with_columns(normalize_exprs)
 
-    pair_candidates: dict[int, tuple[tuple[str, ...], tuple[tuple[int, int], ...]]] = {
-        450: (("sae_eff_450", "SAE_L2_450_525", "SAE_L2_450_635", "SAE", "sae"), ((450, 525), (450, 635))),
-        525: (("sae_eff_525", "SAE_L2_525_635", "SAE_L2_450_525", "SAE_L2_450_635", "SAE", "sae"), ((525, 635), (450, 525), (450, 635))),
-        635: (("sae_eff_635", "SAE_L2_525_635", "SAE_L2_450_635", "SAE", "sae"), ((525, 635), (450, 635))),
+    pair_candidates: dict[int, tuple[tuple[int, int], ...]] = {
+        450: ((450, 525), (450, 635)),
+        525: ((525, 635), (450, 525), (450, 635)),
+        635: ((525, 635), (450, 635)),
     }
     lo, hi = float(clamp_sae[0]), float(clamp_sae[1])
     interp_exprs: list[pl.Expr] = []
@@ -377,9 +383,8 @@ def interpolate_scattering_to_psap(
         src_col = f"sca_{src_wl}"
         if src_col not in out.columns:
             continue
-        col_names, pairs = pair_candidates[src_wl]
-        candidates: list[pl.Expr] = [_finite_expr(pl.col(c)) for c in col_names if c in out.columns]
-        for wl_a, wl_b in pairs:
+        candidates: list[pl.Expr] = []
+        for wl_a, wl_b in pair_candidates[src_wl]:
             pw = _pairwise_sae_expr(out, wl_a, wl_b)
             if pw is not None:
                 candidates.append(_finite_expr(pw))

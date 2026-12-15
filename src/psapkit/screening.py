@@ -1051,6 +1051,8 @@ def process_l1_5_to_l2(
 
         clean_nephe = (
             flag_has_nephe
+            & (~flag_spike_10m)
+            & (~transient)
             & (~pl.col("flag_wind_contam"))
             & (~pl.col("flag_nephe_blacklist"))
             & (~flag_bsc_gt_sca)
