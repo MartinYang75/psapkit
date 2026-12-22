@@ -193,27 +193,43 @@ def test_workflow_end_to_end_filelike():
 def test_dome_c_flow_calibration_all_three_periods():
     from psapkit.calibration import apply_flow_calibration
 
+    test_times = [
+        datetime(2013, 1, 1),
+        datetime(2013, 11, 15),
+        datetime(2015, 1, 1),
+        datetime(2017, 1, 1),
+        datetime(2020, 1, 1),
+    ]
     df = pl.DataFrame({
-        "timestamp": [datetime(2013, 1, 1), datetime(2015, 1, 1), datetime(2020, 1, 1)],
-        "flow_lpm": [1.0, 1.0, 1.0],
-        "sigma_0_green": [0.1, 0.1, 0.1],
-        "sigma_b1999_nsc_green": [0.05, 0.05, 0.05],
-        "sigma_b1999_green": [0.04, 0.04, 0.04],
-        "sigma_v2010_green": [0.03, 0.03, 0.03],
+        "timestamp": test_times,
+        "flow_lpm": [1.0, 1.0, 1.0, 1.0, 1.0],
+        "sigma_0_green": [0.1] * 5,
+        "sigma_b1999_nsc_green": [0.05] * 5,
+        "sigma_b1999_green": [0.04] * 5,
+        "sigma_v2010_green": [0.03] * 5,
     })
-    out = apply_flow_calibration(df, FlowCalibrationConfig.dome_c_default("gt05"))
+    cfg_gt05 = FlowCalibrationConfig.dome_c_default("gt05")
+    assert len(cfg_gt05.segments) == 4
+    out = apply_flow_calibration(df, cfg_gt05)
     base = datetime(2007, 9, 29)
+    p1_s0, p1_i0, p1_sd, p1_id = 0.996529, 0.254283, -8.460121e-5, -1.026721e-5
+    p1_hold_s = p1_s0 + p1_sd * 2239.0
+    p1_hold_i = p1_i0 + p1_id * 2239.0
     expected_q = []
     for ts, (s0, i0, sd, id_) in zip(
-        [datetime(2013, 1, 1), datetime(2015, 1, 1), datetime(2020, 1, 1)],
+        test_times,
         [
-            (0.996780, 0.254151, -8.5015e-5, -1.0025e-5),
-            (0.266544, 0.449459, 1.7495e-4, -6.8862e-5),
-            (0.798455, 0.149982, 2.4040e-5, -2.5906e-5),
+            (p1_s0, p1_i0, p1_sd, p1_id),
+            (p1_hold_s, p1_hold_i, 0.0, 0.0),
+            (p1_hold_s, p1_hold_i, 0.0, 0.0),
+            (0.257567, 0.553518, 1.776495e-4, -9.579547e-5),
+            (0.822336, 0.133159, 2.030047e-5, -2.328770e-5),
         ],
     ):
         nd = (ts - base).total_seconds() / 86400.0
         expected_q.append((s0 + sd * nd) * 1.0 + (i0 + id_ * nd))
+    # Segment 2 freezes flow calibration exactly at the Period 1 endpoint
+    assert expected_q[1] == pytest.approx(expected_q[2])
     for i, eq in enumerate(expected_q):
         assert out["flow_lpm_q_corrected"][i] == pytest.approx(eq)
         assert out["fq"][i] == pytest.approx(1.0 / eq)
@@ -221,6 +237,16 @@ def test_dome_c_flow_calibration_all_three_periods():
         assert out["sigma_b1999_nsc_green_q_corrected"][i] == pytest.approx(0.05 / eq)
     assert "sigma_b1999_green_q_corrected" not in out.columns
     assert "sigma_v2010_green_q_corrected" not in out.columns
+
+    # Non-positive raw flows safely fall back to fq == 1.0 with no inf/nan
+    bad_flow = pl.DataFrame({
+        "timestamp": [datetime(2020, 1, 1), datetime(2020, 1, 2)],
+        "flow_lpm": [-0.05, 0.0],
+        "sigma_0_green": [0.1, 0.1],
+    })
+    bad_out = apply_flow_calibration(bad_flow, cfg_gt05)
+    assert bad_out["fq"].to_list() == pytest.approx([1.0, 1.0])
+    assert all(math.isfinite(v) for v in bad_out["sigma_0_green_q_corrected"].to_list())
 
 
 def test_l1_5_bond1999_and_clean_background_subset():
@@ -1158,3 +1184,76 @@ def test_clean_nephe_excludes_psap_ambient_spikes_and_transients():
         assert out["flag_rapid_transient"][i] is False
         assert out["flag_clean_nephe"][i] is True
     assert out["sae_450_635"][35] == pytest.approx(expected_clean_sae, abs=1e-9)
+
+
+def test_non_destructive_low_flow_hourly_preservation():
+    """Low-flow hours stay as rows in L1.5/L2 with null optics and block cross-hour diffs."""
+    n = 300  # 5 hours (00:00 .. 04:59)
+    timestamps = [datetime(2020, 1, 1) + timedelta(minutes=i) for i in range(n)]
+    tr_vals = [0.95 - 0.0001 * i for i in range(n)]
+    flow_low = [0.30 if 120 <= i < 180 else 1.0 for i in range(n)]
+
+    # Build cumulative AD counts matching tr_vals on normal minutes; inject
+    # extreme counter jumps during the low-flow hour to prove _r0 stays clean.
+    ref_base, sig_base = 1000, 1000
+    refs, sigs = [ref_base], [sig_base]
+    for i in range(1, n):
+        if 120 <= i < 180:
+            d_ref, d_sig = 1000, 50000
+        else:
+            d_ref = 10000
+            d_sig = int(round(d_ref * tr_vals[i]))
+        refs.append(refs[-1] + d_ref)
+        sigs.append(sigs[-1] + d_sig)
+
+    raw_low = pl.DataFrame({
+        "timestamp": timestamps,
+        "flow_lpm": flow_low,
+        "tr_blue": tr_vals,
+        "tr_green": tr_vals,
+        "tr_red": tr_vals,
+        "blue_ad_sample": sigs, "blue_ad_ref": refs,
+        "green_ad_sample": sigs, "green_ad_ref": refs,
+        "red_ad_sample": sigs, "red_ad_ref": refs,
+    })
+
+    # Clean control (without the corrupted low-flow hour) to verify _r0 is untouched
+    refs_c, sigs_c = [ref_base], [sig_base]
+    for i in range(1, n):
+        d_ref = 10000
+        d_sig = int(round(d_ref * tr_vals[i]))
+        refs_c.append(refs_c[-1] + d_ref)
+        sigs_c.append(sigs_c[-1] + d_sig)
+    raw_ctrl = raw_low.with_columns([
+        pl.Series("flow_lpm", [1.0] * n),
+        pl.Series("blue_ad_sample", sigs_c), pl.Series("blue_ad_ref", refs_c),
+        pl.Series("green_ad_sample", sigs_c), pl.Series("green_ad_ref", refs_c),
+        pl.Series("red_ad_sample", sigs_c), pl.Series("red_ad_ref", refs_c),
+    ])
+
+    l15 = process_l1_to_l1_5(raw_low, flow_config=FlowCalibrationConfig.disabled(), resolution="1h")
+    l15_ctrl = process_l1_to_l1_5(raw_ctrl, flow_config=FlowCalibrationConfig.disabled(), resolution="1h")
+
+    assert l15.height == 5
+    # Hour 1 (before low-flow hour) reproduces control tr_recomputed exactly (_r0 uncontaminated)
+    assert l15["tr_recomputed_green"][1] == pytest.approx(l15_ctrl["tr_recomputed_green"][1], abs=1e-9)
+    # Hour 2 (02:00, low-flow) is preserved non-destructively with null optical inversions
+    assert l15["flow_lpm"][2] == pytest.approx(0.30)
+    assert l15["n_valid"][2] == 0
+    assert l15["tr_green"][2] is not None
+    for band in ("blue", "green", "red"):
+        assert l15[f"tr_recomputed_{band}"][2] is None
+        assert l15[f"sigma_0_{band}"][2] is None
+    # Hour 3 (03:00, first normal hour after low-flow) does NOT difference across hour 2
+    assert l15["sigma_0_green"][3] is None
+    # Hour 4 (04:00) resumes valid positive absorption differencing
+    assert l15["sigma_0_green"][4] is not None and l15["sigma_0_green"][4] > 0
+
+    # L2 flags hour 2 cleanly
+    l2 = process_l1_5_to_l2(l15, config=ScreeningConfig(enable_transient_screening=False))
+    assert l2.height == 5
+    assert l2["flag_low_flow"][2] is True
+    assert l2["flag_has_psap"][2] is False
+    assert l2["flag_clean_psap"][2] is False
+    assert l2["flag_low_flow"][3] is False
+    assert l2["flag_clean_psap"][4] is True

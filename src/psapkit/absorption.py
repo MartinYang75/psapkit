@@ -227,9 +227,11 @@ def _add_sigma_1h(df: pl.DataFrame, spot_area_m2: float, cfg: AbsorptionConfig) 
     one_minute = one_minute.with_columns(
         pl.col("sigma_0_green").rolling_mean(window_size=10, min_samples=5).over("spot_id").alias("_s0_10m_ref_green")
     )
+    # Retain low-flow/pump-off minutes so hourly rows remain non-destructive for
+    # downstream flag_low_flow screening; counter sums and _r0 stay > min_flow_lpm only.
     valid_minutes = one_minute.filter(
-        (pl.col("flow_lpm") > cfg.min_flow_lpm)
-        & pl.col("step_dt_seconds").is_between(30., 90.)
+        pl.col("step_dt_seconds").is_between(30., 90.)
+        & pl.col("flow_lpm").is_not_null()
     )
     if valid_minutes.is_empty():
         return pl.DataFrame(schema={"timestamp": pl.Datetime("us"), "n_valid": pl.UInt32, "spot_id": pl.UInt32,
@@ -271,6 +273,7 @@ def _add_sigma_1h(df: pl.DataFrame, spot_area_m2: float, cfg: AbsorptionConfig) 
     dt = (pl.col("timestamp") - pl.col("timestamp").shift(1)).dt.total_seconds()
     valid_hour = (
         (pl.col("n_valid") >= 30) & (pl.col("n_valid").shift(1) >= 30)
+        & (pl.col("flow_lpm") > cfg.min_flow_lpm) & (pl.col("flow_lpm").shift(1) > cfg.min_flow_lpm)
         & pl.col("_spot_consistent") & pl.col("_spot_consistent").shift(1)
         & (pl.col("spot_id") == pl.col("spot_id").shift(1)) & (dt == 3600.)
         & (pl.col("_volume_1h") > 0)

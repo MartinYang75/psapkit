@@ -80,10 +80,13 @@ class FlowCalibrationConfig:
 
     @classmethod
     def dome_c_default(cls, regime: str = "gt05") -> "FlowCalibrationConfig":
-        """Return the three-epoch Dome C PSAP flow-calibration preset.
+        """Return the four-segment Dome C PSAP flow-calibration preset.
 
-        Covers operational epochs starting 2007-09-29, 2014-01-01, and
-        2018-12-08 using drift-corrected linear fits against external flow checks.
+        Covers operational epochs starting 2007-09-29 (Period 1, N=29 linear
+        fit), 2013-11-15 (gap hold frozen at Period 1 endpoint NDays=2239.0
+        through 2016-05-15 without extrapolation), 2016-05-16 (Period 2,
+        N=28 cleaned TSI 4140 VOL fit), and 2018-12-08 (Period 3, N=103
+        cleaned PSAP S/N 99 fit), all referenced to 2007-09-29.
 
         Parameters
         ----------
@@ -94,24 +97,36 @@ class FlowCalibrationConfig:
         Returns
         -------
         FlowCalibrationConfig
-            Configured instance containing the three Dome C :class:`FlowSegment`
+            Configured instance containing the four Dome C :class:`FlowSegment`
             epochs.
         """
         if regime not in {"gt05", "all"}:
             raise ValueError("regime must be 'gt05' or 'all'")
         if regime == "gt05":
+            # Segment 2 holds Segment 1 evaluated at NDays = 2239.0 (2013-11-15).
+            p1_hold_slope = -8.460121e-5 * 2239.0 + 0.996529
+            p1_hold_intercept = -1.026721e-5 * 2239.0 + 0.254283
             coefficients = (
-                (.996780, .254151, -8.5015e-5, -1.0025e-5),
-                (.266544, .449459, 1.7495e-4, -6.8862e-5),
-                (.798455, .149982, 2.4040e-5, -2.5906e-5),
+                (0.996529, 0.254283, -8.460121e-5, -1.026721e-5),
+                (p1_hold_slope, p1_hold_intercept, 0.0, 0.0),
+                (0.257567, 0.553518, 1.776495e-4, -9.579547e-5),
+                (0.822336, 0.133159, 2.030047e-5, -2.328770e-5),
             )
         else:
+            p1_hold_slope = -7.189987e-5 * 2239.0 + 1.021379
+            p1_hold_intercept = -2.477366e-5 * 2239.0 + 0.207125
             coefficients = (
-                (1.021644, .206938, -7.2304e-5, -2.4512e-5),
-                (.411895, .226463, 1.4566e-4, -2.3332e-5),
-                (.850785, .053312, 1.7741e-5, -1.2932e-5),
+                (1.021379, 0.207125, -7.189987e-5, -2.477366e-5),
+                (p1_hold_slope, p1_hold_intercept, 0.0, 0.0),
+                (0.414092, 0.316252, 1.454000e-4, -4.658667e-5),
+                (0.839967, 0.075116, 2.060029e-5, -1.748268e-5),
             )
-        starts = (datetime(2007, 9, 29), datetime(2014, 1, 1), datetime(2018, 12, 8))
+        starts = (
+            datetime(2007, 9, 29),
+            datetime(2013, 11, 15),
+            datetime(2016, 5, 16),
+            datetime(2018, 12, 8),
+        )
         segments = tuple(
             FlowSegment(start, slope, intercept, slope_day, intercept_day)
             for start, (slope, intercept, slope_day, intercept_day) in zip(starts, coefficients)
@@ -166,7 +181,16 @@ def apply_flow_calibration(df: pl.DataFrame, config: FlowCalibrationConfig) -> p
             condition = pl.col("timestamp") >= pl.lit(segment.start_time)
             expr = pl.when(condition).then(value) if expr is None else expr.when(condition).then(value)
         qtrue = expr.otherwise(pl.col("flow_lpm").cast(pl.Float64))
-        fq = pl.when(qtrue > 0).then(pl.col("flow_lpm") / qtrue).otherwise(1.0)
+        fq = (
+            pl.when(
+                (pl.col("flow_lpm") > 0)
+                & (qtrue > 0)
+                & pl.col("flow_lpm").is_finite()
+                & qtrue.is_finite()
+            )
+            .then(pl.col("flow_lpm") / qtrue)
+            .otherwise(1.0)
+        )
     else:
         raise ValueError("Enabled flow calibration requires segments or factor")
     result = df.with_columns(
